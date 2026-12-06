@@ -183,9 +183,11 @@ namespace Segra.Backend.App
                             _ = Task.Run(() => UpdateService.UpdateAppIfNecessary(forceCheck: true));
                             break;
 #if WINDOWS
+#if !FRIEND_RELEASE
                         case "InstallHotkeyBroker":
                             _ = Task.Run(HotkeyBrokerSetup.InstallAsync);
                             break;
+#endif
                         case "InstallHevcExtension":
                             _ = Task.Run(HevcExtensionInstaller.InstallAsync);
                             break;

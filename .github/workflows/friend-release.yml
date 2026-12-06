@@ -26,11 +26,27 @@ jobs:
           fetch-depth: 0
           submodules: recursive
 
+      - name: Set up patched .NET SDK
+        uses: actions/setup-dotnet@v6
+        env:
+          DOTNET_INSTALL_DIR: ${{ runner.temp }}/segra-dotnet
+        with:
+          dotnet-version: '10.0.404'
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: Frontend/package-lock.json
+
       - name: Choose version
+        env:
+          MANUAL_VERSION: ${{ inputs.version }}
         id: version
         shell: pwsh
         run: |
-          $manualVersion = "${{ github.event.inputs.version }}"
+          $manualVersion = $env:MANUAL_VERSION
           if ([string]::IsNullOrWhiteSpace($manualVersion)) {
             $version = "0.1.${{ github.run_number }}"
           } else {
@@ -45,84 +61,9 @@ jobs:
           "tag=v$version" >> $env:GITHUB_OUTPUT
           Write-Host "Version: $version"
 
-      - name: Install Velopack CLI
+      - name: Build and verify Friend Release package
         shell: pwsh
-        run: dotnet tool install -g vpk --version 1.2.161
-
-      - name: Restore backend
-        shell: pwsh
-        run: dotnet restore -r win-x64
-
-      - name: Stamp frontend version
-        working-directory: ./Frontend
-        shell: pwsh
-        run: |
-          $packageJson = Get-Content package.json -Raw | ConvertFrom-Json
-          $packageJson.version = "${{ steps.version.outputs.version }}"
-          $packageJson | ConvertTo-Json -Depth 100 | Set-Content package.json -NoNewline
-
-      - name: Build frontend
-        shell: pwsh
-        run: |
-          Push-Location Frontend
-          npm ci
-          npm run build
-          Pop-Location
-
-      - name: Copy frontend into embedded resources
-        shell: pwsh
-        run: |
-          $destination = "./Resources/wwwroot"
-          if (-not (Test-Path $destination)) {
-            New-Item -ItemType Directory -Path $destination -Force | Out-Null
-          }
-
-          Remove-Item -Path "$destination\*" -Recurse -Force -ErrorAction SilentlyContinue
-          Copy-Item -Path "./Frontend/dist/*" -Destination $destination -Recurse -Force
-
-      - name: Publish app
-        shell: pwsh
-        run: dotnet publish -c Release -f net10.0-windows10.0.19041.0 --self-contained -r win-x64 -o publish --no-restore -p:Version=${{ steps.version.outputs.version }}
-
-      - name: Publish hotkey broker
-        shell: pwsh
-        run: dotnet publish HotkeyBroker/Segra.Hotkeys/Segra.Hotkeys.csproj -c Release -f net10.0-windows10.0.19041.0 -r win-x64 -o publish --no-restore
-
-      - name: Bundle Visual C++ runtime DLLs
-        shell: pwsh
-        run: |
-          $dlls = @(
-            "vcruntime140.dll",
-            "vcruntime140_1.dll",
-            "msvcp140.dll",
-            "concrt140.dll"
-          )
-
-          foreach ($dll in $dlls) {
-            $source = Join-Path $env:WINDIR "System32\$dll"
-            if (-not (Test-Path $source)) {
-              throw "Required Visual C++ runtime DLL was not found on the runner: $source"
-            }
-
-            Copy-Item $source -Destination "./publish/$dll" -Force
-            Write-Host "Bundled $dll"
-          }
-
-      - name: Package installer and update feed
-        shell: pwsh
-        run: |
-          vpk pack `
-            -u Segra `
-            -v ${{ steps.version.outputs.version }} `
-            -p ./publish `
-            -e Segra.exe `
-            -o ./output `
-            --packTitle "Segra" `
-            --noPortable `
-            -i ./Resources/icon.ico `
-            -s ./Resources/splash.png `
-            --splashProgressColor "#fecb00" `
-            --framework webview2
+        run: ./.github/scripts/build-friend-release.ps1 -Version '${{ steps.version.outputs.version }}'
 
       - name: Create tag
         shell: pwsh

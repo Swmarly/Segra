@@ -49,7 +49,7 @@ namespace Segra.Backend.Windows.Input
         /// </summary>
         public static void Start()
         {
-#if WINDOWS && !DEBUG && !LOCAL_BUILD
+#if WINDOWS && !DEBUG && !LOCAL_BUILD && !FRIEND_RELEASE
             var client = new HotkeyBrokerClient();
             client.StateChanged += OnBrokerStateChanged;
             client.ActionFired += HandleBindingFired;
@@ -143,7 +143,9 @@ namespace Segra.Backend.Windows.Input
                 client.Dispose();
             }
 
+#if !FRIEND_RELEASE
             HotkeyBrokerShutdown.RequestShutdown(exitTimeout);
+#endif
         }
 #endif
 

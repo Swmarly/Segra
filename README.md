@@ -53,17 +53,13 @@ This repository includes a GitHub Actions workflow named **Friend Release**.
 It is started manually from the Actions tab and builds a Windows installer, publishes a GitHub Release, and uploads the Velopack update feed files used by the in-app updater.
 
 To ship an update, run **Friend Release** with an optional semantic version and share the latest `Segra-win-Setup.exe` from [releases](https://github.com/Swmarly/Segra/releases/latest).
-Friends only need to install it once; later releases are detected and installed from inside the app.
+Friends only need to install it once. Later releases are detected and installed from inside the app.
+
+Friend Release uses OBS for ordinary hotkeys. Hotkeys over elevated games require the signed UIAccess helper supplied by the signed release workflow.
 
 ### OBS runtime
 
 Windows downloads the selected OBS runtime on first use. The Flatpak build creates and bundles its Linux OBS runtime from source.
-
-Developers can place the verified bundle at the path expected by the build by running:
-
-```powershell
-./scripts/Download-ObsBundle.ps1
-```
 
 ### Linux (Alpha)
 
@@ -113,7 +109,7 @@ Segra is **GPLv2 licensed**.
 | Reviewers | @Segergren |
 | Approvers | @Segergren |
 
-See our [Privacy Policy](https://segra.tv/privacy).
+See our [Privacyâ€¯Policy](https://segra.tv/privacy).
 
 ## Star History
 

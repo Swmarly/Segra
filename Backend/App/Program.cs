@@ -73,7 +73,7 @@ namespace Segra.Backend.App
         [STAThread]
         static void Main(string[] args)
         {
-#if WINDOWS
+#if WINDOWS && !FRIEND_RELEASE
             // Elevated helper mode: install the UIAccess hotkey broker, then exit. Runs before logging
             // (the main instance holds the log file) and before the single-instance handshake.
             if (args.Contains(Segra.Backend.Windows.Input.HotkeyBroker.HotkeyBrokerInstaller.InstallArgument))

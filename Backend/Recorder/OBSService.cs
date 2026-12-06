@@ -4343,8 +4343,13 @@ namespace Segra.Backend.Recorder
                 // Filter versions based on current Segra version compatibility
                 if (response != null && response.Count > 0)
                 {
-                    // Get the current Segra version
-                    NuGet.Versioning.SemanticVersion currentVersion = UpdateService.GetCurrentVersion();
+#if FRIEND_RELEASE
+                    // The upstream OBS catalog uses upstream app versions. Friend Release
+                    // keeps its own version sequence for Velopack updates.
+                    var compatibilityVersion = new NuGet.Versioning.SemanticVersion(2, 0, 2);
+#else
+                    var compatibilityVersion = UpdateService.GetCurrentVersion();
+#endif
 
                     // Filter to only compatible versions
                     List<Core.Models.OBSVersion> compatibleVersions = response.Where(v =>
@@ -4352,18 +4357,18 @@ namespace Segra.Backend.Recorder
                         // SupportsFrom: null or empty means no lower limit
                         bool supportsFrom = string.IsNullOrEmpty(v.SupportsFrom) ||
                                           (NuGet.Versioning.SemanticVersion.TryParse(v.SupportsFrom, out var minVersion) &&
-                                           currentVersion >= minVersion);
+                                           compatibilityVersion >= minVersion);
 
                         // SupportsTo: null or empty means no upper limit
                         bool supportsTo = v.SupportsTo == null ||
                                         string.IsNullOrEmpty(v.SupportsTo) ||
                                         (NuGet.Versioning.SemanticVersion.TryParse(v.SupportsTo, out var maxVersion) &&
-                                         currentVersion <= maxVersion);
+                                         compatibilityVersion <= maxVersion);
 
                         return supportsFrom && supportsTo;
                     }).ToList();
 
-                    Log.Information($"Compatible OBS versions for Segra {currentVersion}: {string.Join(", ", compatibleVersions.Select(v => v.Version))}");
+                    Log.Information($"Compatible OBS versions for Segra {compatibilityVersion}: {string.Join(", ", compatibleVersions.Select(v => v.Version))}");
                     response = compatibleVersions;
                 }
 #endif
