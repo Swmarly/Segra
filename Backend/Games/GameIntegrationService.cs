@@ -138,6 +138,46 @@ namespace Segra.Backend.Games
             }
         }
 
+#if WINDOWS
+        internal static OcrIntegration? CreateSessionDetector(Content session, string? gameOverride)
+        {
+            string game = gameOverride ?? session.Game ?? "";
+            int? igdbId = gameOverride == null ? session.IgdbId : null;
+            string? exePath = gameOverride == null ? session.GameExePath : null;
+
+            return igdbId switch
+            {
+                ROCKET_LEAGUE_IGDB_ID => new RocketLeagueIntegration(),
+                GTA_V_IGDB_ID or FIVEM_IGDB_ID or RAGE_MP_IGDB_ID => new GtaIntegration(),
+                WARDOGS_IGDB_ID => new WardogsIntegration(),
+                DEADLOCK_IGDB_ID => new DeadlockIntegration(),
+                BATTLEFIELD_6_IGDB_ID => new Battlefield6Integration(),
+                VALORANT_IGDB_ID => new ValorantIntegration(),
+                OVERWATCH_IGDB_ID => new OverwatchIntegration(),
+                THE_FINALS_IGDB_ID => new TheFinalsIntegration(),
+                MODERN_WARFARE_4_IGDB_ID => new ModernWarfare4Integration(),
+                _ => game.Trim().ToUpperInvariant() switch
+                {
+                    "ROCKET LEAGUE" => new RocketLeagueIntegration(),
+                    "GRAND THEFT AUTO V" or "GRAND THEFT AUTO ONLINE" or "FIVEM" or "RAGE MULTIPLAYER" => new GtaIntegration(),
+                    "WARDOGS" => new WardogsIntegration(),
+                    "DEADLOCK" => new DeadlockIntegration(),
+                    "BATTLEFIELD 6" => new Battlefield6Integration(),
+                    "VALORANT" => new ValorantIntegration(),
+                    "OVERWATCH" or "OVERWATCH 2" => new OverwatchIntegration(),
+                    "THE FINALS" => new TheFinalsIntegration(),
+                    "CALL OF DUTY: MODERN WARFARE 4" => new ModernWarfare4Integration(),
+                    _ when game.Contains("Apex Legends", StringComparison.OrdinalIgnoreCase) ||
+                        Path.GetFileName(exePath) is string exe &&
+                        (exe.Equals("r5apex.exe", StringComparison.OrdinalIgnoreCase) ||
+                        exe.Equals("r5apex_dx12.exe", StringComparison.OrdinalIgnoreCase)) => new ApexLegendsIntegration(),
+                    _ when IsCallOfDutyHq(exePath) => new ModernWarfare4Integration(),
+                    _ => null
+                }
+            };
+        }
+#endif
+
         // The newest Call of Duty runs as the HQ launcher's own cod.exe with a generic window title, so it can't be told apart
         private static bool IsCallOfDutyHq(string? exePath) =>
             exePath != null && Path.GetFileName(exePath).Equals("cod.exe", StringComparison.OrdinalIgnoreCase);

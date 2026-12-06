@@ -1,5 +1,4 @@
 using Serilog;
-using ObsKit.NET.Sources;
 using Segra.Backend.Core.Models;
 
 namespace Segra.Backend.Games.ModernWarfare4
@@ -66,7 +65,7 @@ namespace Segra.Backend.Games.ModernWarfare4
         // "KILLCAM" banner at the top of the screen, the killcam shows the card again
         private static readonly CropRegion KillcamRegion = new(X: 0.40, Y: 0.0, Width: 0.20, Height: 0.07);
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(OcrFrame source)
         {
             bool card = _cardSeen;
             _cardSeen = false;
@@ -79,7 +78,7 @@ namespace Segra.Backend.Games.ModernWarfare4
             if (screenshot == null)
                 return;
 
-            var (kills, deaths) = _detector.Poll(screenshot.Pixels, (int)screenshot.Width, (int)screenshot.Height, scale, card, killcam, DateTime.Now);
+            var (kills, deaths) = _detector.Poll(screenshot.Pixels, (int)screenshot.Width, (int)screenshot.Height, scale, card, killcam, DetectionTime);
             foreach (var time in kills)
             {
                 AddBookmark(BookmarkType.Kill, time);

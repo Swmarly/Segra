@@ -163,6 +163,19 @@ namespace Segra.Backend.App
                             root.TryGetProperty("Parameters", out JsonElement checkMergeParameterElement);
                             _ = Task.Run(() => HandleCheckMerge(checkMergeParameterElement));
                             break;
+#if WINDOWS
+                        case "DetectSessionBookmarks":
+                            if (root.TryGetProperty("Parameters", out JsonElement scanParameters) &&
+                                scanParameters.ValueKind == JsonValueKind.Object &&
+                                scanParameters.TryGetProperty("Id", out JsonElement scanId) &&
+                                scanId.ValueKind == JsonValueKind.String)
+                            {
+                                string? scanGame = scanParameters.TryGetProperty("Game", out JsonElement gameElement) &&
+                                    gameElement.ValueKind == JsonValueKind.String ? gameElement.GetString() : null;
+                                _ = Task.Run(() => SessionBookmarkScan.RunAsync(scanId.GetString()!, scanGame));
+                            }
+                            break;
+#endif
                         case "CreateAiClip":
                             root.TryGetProperty("Parameters", out JsonElement aiClipParameterElement);
                             _ = Task.Run(() => HandleCreateAiClip(aiClipParameterElement));

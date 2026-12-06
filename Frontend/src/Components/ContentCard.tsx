@@ -16,6 +16,7 @@ import {
   Crown,
   Copy,
   Bookmark,
+  ScanSearch,
   ExternalLink,
   Skull,
 } from 'lucide-react';
@@ -25,6 +26,7 @@ import { useAiHighlights } from '../Context/AiHighlightsContext';
 import { useCompression } from '../Context/CompressionContext';
 import { useContentMigration } from '../Context/ContentMigrationContext';
 import Button from './Button';
+import DetectBookmarksModal from './DetectBookmarksModal';
 import MatchTooltip from './MatchTooltip';
 import GameIcon from './GameIcon';
 import { useDeleteConfirmation } from '../Hooks/useDeleteConfirmation';
@@ -86,7 +88,7 @@ export default function ContentCard({
   gameIcon,
 }: VideoCardProps) {
   const { enableAi, showNewBadgeOnVideos, airplaneMode } = useSettings();
-  const { cacheFolder, content: allContent } = useAppState();
+  const { cacheFolder, content: allContent, platform } = useAppState();
   const patchContent = usePatchContent();
   const { openModal, closeModal } = useModal();
   const { aiProgress } = useAiHighlights();
@@ -441,6 +443,8 @@ export default function ContentCard({
     };
   }, []);
 
+  const canScanBookmarks = type === 'Session' && platform === 'windows';
+
   const openContextMenu = (event: React.MouseEvent) => {
     if (isBusy) return;
 
@@ -455,6 +459,7 @@ export default function ContentCard({
       (!airplaneMode && (type === 'Clip' || type === 'Highlight') ? 1 : 0) +
       (type === 'Clip' || type === 'Highlight' || type === 'Buffer' ? 1 : 0) +
       (type === 'Session' && enableAi ? 1 : 0) +
+      (canScanBookmarks ? 1 : 0) +
       ((type === 'Clip' || type === 'Highlight') && !content?.compressed ? 1 : 0);
     const menuHeight = actionCount * 40 + 16;
     setContextMenuPosition({
@@ -498,6 +503,30 @@ export default function ContentCard({
           >
             <Copy size={20} />
             <span>Copy</span>
+          </Button>
+        </li>
+      )}
+      {canScanBookmarks && (
+        <li>
+          <Button
+            variant="menu"
+            disabled={isCreatingHighlight}
+            onClick={() => {
+              closeMenu();
+              openModal(
+                <DetectBookmarksModal
+                  sessionGame={content!.game}
+                  onClose={closeModal}
+                  onScan={(game) => {
+                    sendMessageToBackend('DetectSessionBookmarks', { Id: content!.id, Game: game });
+                    closeModal();
+                  }}
+                />,
+              );
+            }}
+          >
+            <ScanSearch size={20} />
+            <span>Detect Bookmarks</span>
           </Button>
         </li>
       )}

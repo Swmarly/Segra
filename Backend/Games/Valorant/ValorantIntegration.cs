@@ -1,6 +1,5 @@
 using Serilog;
 using System.Text;
-using ObsKit.NET.Sources;
 using Segra.Backend.Core.Models;
 
 namespace Segra.Backend.Games.Valorant
@@ -110,10 +109,10 @@ namespace Segra.Backend.Games.Valorant
         protected override void ProcessText(string text)
         {
             if (text.Contains("KILLED BY", StringComparison.OrdinalIgnoreCase))
-                _panelSeen = DateTime.Now;
+                _panelSeen = DetectionTime;
         }
 
-        protected override Task OnPoll(GameCapture source)
+        protected override Task OnPoll(OcrFrame source)
         {
             double scale = source.Height / 1080.0;
             uint left = (uint)Math.Max(source.Width - FeedWidth * scale, 0);
@@ -125,7 +124,7 @@ namespace Segra.Backend.Games.Valorant
             if (rows == null)
                 return Task.CompletedTask;
 
-            foreach (var time in _feed.Update(rows, DateTime.Now))
+            foreach (var time in _feed.Update(rows, DetectionTime))
             {
                 AddBookmark(BookmarkType.Kill, time);
                 Log.Information("[Valorant] Detected kill feed entry -> Kill");

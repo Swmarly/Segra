@@ -1,5 +1,4 @@
 using Serilog;
-using ObsKit.NET.Sources;
 using Segra.Backend.Recorder;
 using System.Drawing.Imaging;
 using System.Drawing.Drawing2D;
@@ -21,6 +20,21 @@ namespace Segra.Backend.Games
         private readonly OcrConfig _config;
         private readonly Dictionary<BookmarkType, DateTime> _lastEventTime;
         private readonly Dictionary<BookmarkType, PendingEvent> _pendingEvents = new();
+
+        private static readonly DateTime ScanStart = DateTime.UnixEpoch;
+        private List<Bookmark>? _scannedBookmarks;
+        private DateTime _frameTime;
+
+        protected DateTime DetectionTime => _scannedBookmarks == null ? DateTime.Now : _frameTime;
+        protected DateTime DetectionTimeUtc => _scannedBookmarks == null ? DateTime.UtcNow : _frameTime;
+        internal int PollIntervalMs => _config.PollIntervalMs;
+
+        internal async Task ScanFrameAsync(OcrFrame frame, TimeSpan position, List<Bookmark> bookmarks)
+        {
+            _scannedBookmarks = bookmarks;
+            _frameTime = ScanStart + position;
+            await ProcessFrameAsync(frame).ConfigureAwait(false);
+        }
 
         private readonly record struct PendingEvent(
             string Keyword,
@@ -133,37 +147,7 @@ namespace Segra.Backend.Games
                     }
 
                     if (ShouldPoll())
-                    {
-                        var result = _config.CropRegion == null ? null : await Recognize(source, _config.CropRegion, _config.Threshold).ConfigureAwait(false);
-                        if (_config.ActiveExclusions.Count == 0 && _config.AdditionalCropRegions.Count == 0)
-                        {
-                            if (result != null)
-                                ProcessText(result.Text);
-                        }
-                        else
-                        {
-                            var activeExclusions = new List<OcrExclusion>();
-                            foreach (var exclusion in _config.ActiveExclusions)
-                            {
-                                var hud = await Recognize(source, exclusion.CropRegion, _config.Threshold).ConfigureAwait(false);
-                                if (hud != null && exclusion.Fragments.Any(fragment => FuzzyContains(hud.Text, fragment)))
-                                    activeExclusions.Add(exclusion);
-                            }
-
-                            var texts = new List<string>();
-                            if (result != null)
-                                texts.Add(result.Text);
-                            foreach (var crop in _config.AdditionalCropRegions)
-                            {
-                                var extra = await Recognize(source, crop, _config.Threshold).ConfigureAwait(false);
-                                if (extra != null)
-                                    texts.Add(extra.Text);
-                            }
-                            MatchKeywords(string.Join(" ", texts), activeExclusions);
-                        }
-
-                        await OnPoll(source).ConfigureAwait(false);
-                    }
+                        await ProcessFrameAsync(new OcrFrame(source)).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException)
                 {
@@ -178,10 +162,43 @@ namespace Segra.Backend.Games
             }
         }
 
+        private async Task ProcessFrameAsync(OcrFrame frame)
+        {
+            var result = _config.CropRegion == null ? null : await Recognize(frame, _config.CropRegion, _config.Threshold).ConfigureAwait(false);
+            if (_config.ActiveExclusions.Count == 0 && _config.AdditionalCropRegions.Count == 0)
+            {
+                if (result != null || (_scannedBookmarks != null && _config.CropRegion != null))
+                    ProcessText(result?.Text ?? "");
+            }
+            else
+            {
+                var activeExclusions = new List<OcrExclusion>();
+                foreach (var exclusion in _config.ActiveExclusions)
+                {
+                    var hud = await Recognize(frame, exclusion.CropRegion, _config.Threshold).ConfigureAwait(false);
+                    if (hud != null && exclusion.Fragments.Any(fragment => FuzzyContains(hud.Text, fragment)))
+                        activeExclusions.Add(exclusion);
+                }
+
+                var texts = new List<string>();
+                if (result != null)
+                    texts.Add(result.Text);
+                foreach (var crop in _config.AdditionalCropRegions)
+                {
+                    var extra = await Recognize(frame, crop, _config.Threshold).ConfigureAwait(false);
+                    if (extra != null)
+                        texts.Add(extra.Text);
+                }
+                MatchKeywords(string.Join(" ", texts), activeExclusions);
+            }
+
+            await OnPoll(frame).ConfigureAwait(false);
+        }
+
         /// <summary>
         /// Runs after the main region on every poll, for integrations that read more of the screen.
         /// </summary>
-        protected virtual Task OnPoll(GameCapture source) => Task.CompletedTask;
+        protected virtual Task OnPoll(OcrFrame source) => Task.CompletedTask;
 
         /// <summary>
         /// Whether to read the screen on this poll, for integrations that know when the game is in a menu.
@@ -194,7 +211,7 @@ namespace Segra.Backend.Games
         /// and drops long horizontal lines like the outlines of boxed labels.
         /// Returns null when no frame is available.
         /// </summary>
-        protected async Task<OcrResult?> Recognize(GameCapture source, CropRegion crop, int threshold, float rotation = 0, bool localContrast = false)
+        protected async Task<OcrResult?> Recognize(OcrFrame source, CropRegion crop, int threshold, float rotation = 0, bool localContrast = false)
         {
             var srcW = source.Width;
             var srcH = source.Height;
@@ -292,7 +309,7 @@ namespace Segra.Backend.Games
                 if (keyword.MatchCase ? !text.Contains(keyword.Text, StringComparison.Ordinal) : !FuzzyContains(text, keyword.Text))
                     continue;
 
-                var now = DateTime.UtcNow;
+                var now = DetectionTimeUtc;
                 if (now - _lastEventTime[keyword.BookmarkType] < (keyword.Cooldown ?? _config.EventCooldown))
                 {
                     if (keyword.ExtendCooldownWhileVisible)
@@ -310,7 +327,7 @@ namespace Segra.Backend.Games
                     if (!_pendingEvents.ContainsKey(keyword.BookmarkType))
                     {
                         _pendingEvents[keyword.BookmarkType] = new PendingEvent(
-                            keyword.Text, keyword.ExcludeFragments, now, DateTime.Now);
+                            keyword.Text, keyword.ExcludeFragments, now, DetectionTime);
                         Log.Debug($"[{_config.LogPrefix}] Pending '{keyword.Text}' detection, waiting for confirmation");
                     }
                 }
@@ -503,14 +520,14 @@ namespace Segra.Backend.Games
 
         private void ProcessPendingEvents(string ocrText, IReadOnlyList<OcrExclusion> activeExclusions)
         {
-            var now = DateTime.UtcNow;
+            var now = DetectionTimeUtc;
             var toRemove = new List<BookmarkType>();
 
             foreach (var (bookmarkType, pending) in _pendingEvents)
             {
                 if (IsBlockedByActiveExclusions(bookmarkType, activeExclusions))
                 {
-                    Log.Debug($"[{_config.LogPrefix}] Cancelled pending '{pending.Keyword}' — active OCR exclusion");
+                    Log.Debug($"[{_config.LogPrefix}] Cancelled pending '{pending.Keyword}' â€” active OCR exclusion");
                     toRemove.Add(bookmarkType);
                     continue;
                 }
@@ -519,7 +536,7 @@ namespace Segra.Backend.Games
                 if (ocrText.Length > 0 &&
                     pending.ExcludeFragments.Any(f => ocrText.Contains(f, StringComparison.OrdinalIgnoreCase)))
                 {
-                    Log.Debug($"[{_config.LogPrefix}] Cancelled pending '{pending.Keyword}' — exclude fragment detected");
+                    Log.Debug($"[{_config.LogPrefix}] Cancelled pending '{pending.Keyword}' â€” exclude fragment detected");
                     toRemove.Add(bookmarkType);
                     continue;
                 }
@@ -530,7 +547,7 @@ namespace Segra.Backend.Games
                     // Another keyword (e.g. "+100") may have already fired for this type
                     if (now - _lastEventTime[bookmarkType] < _config.EventCooldown)
                     {
-                        Log.Debug($"[{_config.LogPrefix}] Dropped pending '{pending.Keyword}' — already bookmarked by another keyword");
+                        Log.Debug($"[{_config.LogPrefix}] Dropped pending '{pending.Keyword}' â€” already bookmarked by another keyword");
                         toRemove.Add(bookmarkType);
                         continue;
                     }
@@ -548,6 +565,13 @@ namespace Segra.Backend.Games
 
         protected void AddBookmark(BookmarkType type, DateTime? detectionTime = null)
         {
+            if (_scannedBookmarks != null)
+            {
+                var time = (detectionTime ?? DetectionTime) - ScanStart - _config.TimeCompensation;
+                _scannedBookmarks.Add(new Bookmark { Type = type, Time = time < TimeSpan.Zero ? TimeSpan.Zero : time });
+                return;
+            }
+
             var recording = AppState.Instance.Recording;
             if (recording == null)
             {
@@ -558,7 +582,7 @@ namespace Segra.Backend.Games
             var bookmark = new Bookmark
             {
                 Type = type,
-                Time = (detectionTime ?? DateTime.Now) - recording.StartTime - _config.TimeCompensation
+                Time = (detectionTime ?? DetectionTime) - recording.StartTime - _config.TimeCompensation
             };
             recording.AddBookmark(bookmark);
             Log.Information($"[{_config.LogPrefix}] BOOKMARK ADDED: {type} at {bookmark.Time}");

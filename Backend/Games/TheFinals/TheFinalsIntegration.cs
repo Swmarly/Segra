@@ -1,5 +1,4 @@
 using Serilog;
-using ObsKit.NET.Sources;
 using Segra.Backend.Core.Models;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -36,9 +35,9 @@ namespace Segra.Backend.Games.TheFinals
             TimeCompensation = TimeSpan.FromSeconds(0.5),
         };
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(OcrFrame source)
         {
-            var now = DateTime.Now;
+            var now = DetectionTime;
             var screenshot = source.TakeScreenshot(0, (uint)(source.Height * BarBandTop), 0, (uint)(source.Height * (1 - BarBandTop)));
             bool barVisible = screenshot != null && IsDeathBar(screenshot.Pixels, (int)screenshot.Width, (int)screenshot.Height);
             string barText = barVisible ? (await Recognize(source, DeathBarRegion, BarThreshold).ConfigureAwait(false))?.Text ?? "" : "";

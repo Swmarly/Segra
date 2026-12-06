@@ -1,5 +1,4 @@
 using Serilog;
-using ObsKit.NET.Sources;
 using Segra.Backend.Core.Models;
 using global::Windows.Media.Ocr;
 
@@ -98,9 +97,9 @@ namespace Segra.Backend.Games.Overwatch
             TimeCompensation = TimeSpan.FromSeconds(0.1),
         };
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(OcrFrame source)
         {
-            var now = DateTime.Now;
+            var now = DetectionTime;
             double scale = source.Height / 1080.0;
             var strip = source.TakeScreenshot(0, (uint)(ReplayBarTop * scale), source.Width, (uint)((LineBottom - ReplayBarTop) * scale));
             bool bar = strip != null && EdgeShare(strip, scale, BarTop, LineTop, LineBottom) >= 0.6;
@@ -183,7 +182,7 @@ namespace Segra.Backend.Games.Overwatch
         }
 
         // Share of columns where the light line is clearly brighter than the dark bar above it, in a strip from ReplayBarTop
-        private static double EdgeShare(ScreenshotData strip, double scale, int barTop, int lineTop, int lineBottom)
+        private static double EdgeShare(OcrFrame.Screenshot strip, double scale, int barTop, int lineTop, int lineBottom)
         {
             int width = (int)strip.Width, height = (int)strip.Height;
             int step = Math.Max((int)(8 * scale), 1);
@@ -211,7 +210,7 @@ namespace Segra.Backend.Games.Overwatch
         }
 
         // Finds the boxes centered in the notice area, measured in 1080p pixels
-        private static List<Box> ReadNotices(ScreenshotData screenshot, double scale)
+        private static List<Box> ReadNotices(OcrFrame.Screenshot screenshot, double scale)
         {
             // Resample to 1080p so every size below is in 1080p pixels
             int sw = (int)screenshot.Width, sh = (int)screenshot.Height;
@@ -380,7 +379,7 @@ namespace Segra.Backend.Games.Overwatch
             return (rgb[i] + rgb[i + 1] + rgb[i + 2]) / 3;
         }
 
-        private async Task<bool> ContainsAsync(GameCapture source, double scale, Box box, string word)
+        private async Task<bool> ContainsAsync(OcrFrame source, double scale, Box box, string word)
         {
             double x = source.Width / 2.0 - box.Width / 2.0 * scale, y = (box.Top - 4) * scale;
             var crop = new CropRegion(x / source.Width, y / source.Height, box.Width * scale / source.Width, 36 * scale / source.Height);
@@ -390,7 +389,7 @@ namespace Segra.Backend.Games.Overwatch
 
         // The player's rows in the kill feed beyond the final blows counted while those rows can still be up are new
         // Reads the name under the health bar, the player's is the read most others agree with
-        private async Task<string?> ReadPlayerAsync(GameCapture source, double scale)
+        private async Task<string?> ReadPlayerAsync(OcrFrame source, double scale)
         {
             var region = Region(source, scale, NameLeft, NameTop, NameWidth, NameHeight);
             var name = PickName(await Recognize(source, region, BrightText).ConfigureAwait(false))
@@ -405,7 +404,7 @@ namespace Segra.Backend.Games.Overwatch
             return Enumerable.Reverse(_names).MaxBy(read => _names.Count(other => SameName(other, read)));
         }
 
-        private async Task<bool> IsFinalBlowAsync(GameCapture source, double scale, string player, DateTime now)
+        private async Task<bool> IsFinalBlowAsync(OcrFrame source, double scale, string player, DateTime now)
         {
             _finalBlows.RemoveAll(time => now - time > FeedRowLifetime);
             var feedRegion = Region(source, scale, source.Width / scale - FeedWidth, FeedTop, FeedWidth, FeedHeight);
@@ -421,7 +420,7 @@ namespace Segra.Backend.Games.Overwatch
             return false;
         }
 
-        private static CropRegion Region(GameCapture source, double scale, double left, double top, double width, double height) =>
+        private static CropRegion Region(OcrFrame source, double scale, double left, double top, double width, double height) =>
             new(left * scale / source.Width, top * scale / source.Height, width * scale / source.Width, height * scale / source.Height);
 
         // The only word next to the rank number, prompts like "LALT SELECT PERK" take its place at times

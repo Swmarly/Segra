@@ -1,5 +1,4 @@
 using Serilog;
-using ObsKit.NET.Sources;
 using Segra.Backend.Core.Models;
 using System.Text.RegularExpressions;
 
@@ -64,7 +63,7 @@ namespace Segra.Backend.Games.Battlefield6
             TimeCompensation = TimeSpan.FromSeconds(0.5),
         };
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(OcrFrame source)
         {
             var result = await Recognize(source, LabelRegion, 0, localContrast: true).ConfigureAwait(false);
             if (result == null)
@@ -82,7 +81,7 @@ namespace Segra.Backend.Games.Battlefield6
                 (uint)(source.Width * SkullRegion.Width), (uint)(source.Height * SkullRegion.Height));
             bool skull = screenshot != null && FindSkull(screenshot.Pixels, (int)screenshot.Width, (int)screenshot.Height, source.Height);
 
-            var now = DateTime.UtcNow;
+            var now = DetectionTimeUtc;
             int kills = _labels.Update(words, skull, now);
             int streak = 0;
             if (_labels.CardVisible(now))

@@ -1,5 +1,4 @@
 using Serilog;
-using ObsKit.NET.Sources;
 using Segra.Backend.Core.Models;
 using global::Windows.Media.Ocr;
 using System.Text.RegularExpressions;
@@ -32,7 +31,7 @@ namespace Segra.Backend.Games.Deadlock
             if (!FuzzyContains(text, "Respawn in"))
                 return;
 
-            var now = DateTime.UtcNow;
+            var now = DetectionTimeUtc;
             if (now >= _deadUntil)
             {
                 AddBookmark(BookmarkType.Death);
@@ -48,16 +47,16 @@ namespace Segra.Backend.Games.Deadlock
                 _deadUntil = until;
         }
 
-        protected override async Task OnPoll(GameCapture source)
+        protected override async Task OnPoll(OcrFrame source)
         {
             var result = await Recognize(source, BadgeRegion, 0).ConfigureAwait(false);
             if (result == null)
                 return;
 
-            var now = DateTime.UtcNow;
+            var now = DetectionTimeUtc;
             foreach (var badge in _badges.Update(result, (double)source.Width / source.Height, now))
             {
-                AddBookmark(badge.Type, DateTime.Now - (now - badge.FirstSeen));
+                AddBookmark(badge.Type, DetectionTime - (now - badge.FirstSeen));
                 Log.Information($"[Deadlock] Detected {badge.Type} badge ({(badge.Amount.Length > 0 ? badge.Amount + " souls" : "no souls")}{(badge.Labeled ? "" : ", label unread")})");
             }
         }
