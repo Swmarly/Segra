@@ -1,23 +1,50 @@
+import { useState } from 'react';
 import { Crown, Play } from 'lucide-react';
 import ContentPage from '../Components/ContentPage';
 import { useAppState } from '../Context/AppStateContext';
+import { useClipping } from '../Context/ClippingContext';
+import { useSettings } from '../Context/SettingsContext';
 import ContentCard from '../Components/ContentCard';
 import { includeInHighlight } from '../Models/types';
 import { useAiHighlights } from '../Context/AiHighlightsContext';
-import { useSettings } from '../Context/SettingsContext';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 import Button from '../Components/Button';
+import LiveSessionCard from '../Components/LiveSessionCard';
 
 export default function Sessions() {
-  const { content, recording } = useAppState();
-  const { aiProgress } = useAiHighlights();
-  const { enableAi } = useSettings();
+  const { isFinishingRecording, recording, content } = useAppState();
+  const { showLiveSessionCard, enableAi } = useSettings();
+  const { clippingProgress } = useClipping();
+  const isMergingSessions = Object.values(clippingProgress).some(
+    (p) => p.outputType === 'Session' && p.progress >= 0,
+  );
 
-  // Pre-render the progress card element
-  const isRecordingFinishing = recording && recording.endTime !== null;
-  const progressCardElement = isRecordingFinishing ? (
-    <ContentCard key="recording-progress" type="Session" isLoading />
-  ) : null;
+  // Keep the last recording so its card can stay in place while the file is finalized
+  const [lastRecording, setLastRecording] = useState(recording);
+  if (recording && recording !== lastRecording) setLastRecording(recording);
+
+  const isFinishing = !recording && isFinishingRecording;
+  const liveRecording = recording ?? (isFinishing ? lastRecording : null);
+  const showLiveCard = showLiveSessionCard && !!liveRecording?.filePath;
+  const { aiProgress } = useAiHighlights();
+
+  const showProgress = showLiveCard || isFinishingRecording || isMergingSessions;
+  const isSavingRecording = isFinishingRecording && !showLiveCard;
+
+  const progressCardElement = (
+    <>
+      {showLiveCard && (
+        <LiveSessionCard
+          key={`live-${liveRecording!.filePath}`}
+          recording={liveRecording!}
+          isFinishing={isFinishing}
+        />
+      )}
+      {(isSavingRecording || isMergingSessions) && (
+        <ContentCard key="recording-progress" type="Session" isLoading />
+      )}
+    </>
+  );
 
   const processingFileNames = new Set(
     Object.values(aiProgress)
@@ -42,10 +69,10 @@ export default function Sessions() {
     <ContentPage
       contentType="Session"
       sectionId="sessions"
-      title="Sessions"
+      title="Full Sessions"
       Icon={Play}
-      progressItems={isRecordingFinishing ? { recording: true } : {}}
-      isProgressVisible={isRecordingFinishing}
+      progressItems={showProgress ? { recording: true } : {}}
+      isProgressVisible={showProgress}
       progressCardElement={progressCardElement}
       headerActions={
         enableAi ? (

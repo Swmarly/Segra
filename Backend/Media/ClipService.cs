@@ -1,6 +1,7 @@
 using Serilog;
 using Segra.Backend.App;
 using Segra.Backend.Core;
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using Segra.Backend.Shared;
 using System.Globalization;
@@ -16,9 +17,14 @@ namespace Segra.Backend.Media
         // Clip IDs that were explicitly cancelled by the user, so their FFmpeg failures are not surfaced as errors
         private static readonly HashSet<int> CancelledClipIds = new();
         private static readonly object ProcessLock = new();
+        // Reading a long session's index takes a moment, and the frontend asks on every selection change
+        private static readonly ConcurrentDictionary<string, StreamFormats?> StreamFormatsCache = new();
 
-        public static async Task CreateClips(List<Segment> segments, bool createSeparateClips = false)
+        // copyMatchingVideo is for segments that cover whole videos: when all of them share identical
+        // encoder headers, their video is joined as is instead of being re-encoded
+        public static async Task CreateClips(List<Segment> segments, bool createSeparateClips = false, bool copyMatchingVideo = false)
         {
+            using var work = BackgroundWork.Begin();
             int id = Guid.NewGuid().GetHashCode();
             List<string> tempClipFiles = new List<string>();
             List<Segment> extractedSegments = new List<Segment>();
@@ -50,8 +56,7 @@ namespace Segra.Backend.Media
 
                 // Use game from first segment for the output folder
                 var firstSegment = segments.FirstOrDefault();
-                string outputGameFolder = StorageService.SanitizeGameNameForFolder(firstSegment?.Game ?? "Unknown");
-                string outputFolder = PathUtils.Combine(videoFolder, FolderNames.Clips, outputGameFolder);
+                string outputFolder = StorageService.GetOutputFolder(PathUtils.Combine(videoFolder, FolderNames.Clips), firstSegment?.Game);
                 Directory.CreateDirectory(outputFolder);
 
                 if (!FFmpegService.FFmpegExists())
@@ -88,23 +93,31 @@ namespace Segra.Backend.Media
                     perSegmentTrackNames,
                     perSegmentTrackTypes);
 
+                // Use the actual file path from metadata when available, fall back to reconstructed path
+                List<string> inputFilePaths = segments.Select(segment =>
+                {
+                    if (!string.IsNullOrEmpty(segment.FilePath) && File.Exists(segment.FilePath))
+                        return segment.FilePath;
+
+                    string inputGameFolder = StorageService.SanitizeGameNameForFolder(segment.Game);
+                    string inputFolderName = FolderNames.GetVideoFolderName(Enum.Parse<Content.ContentType>(segment.Type));
+                    return PathUtils.Combine(videoFolder, inputFolderName, inputGameFolder, $"{segment.FileName}.mp4");
+                }).ToList();
+
+                // The join copies the encoded streams, so clips cut from different videos must share one format
+                List<string> sourceVideos = inputFilePaths.Where(File.Exists).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                bool joinsVideos = !createSeparateClips && sourceVideos.Count > 1;
+                List<WebcamLayer?> webcams = segments.Select(GetVisibleWebcam).ToList();
+                bool copyVideo = copyMatchingVideo && joinsVideos && webcams.All(w => w == null) && await HaveSameStreamFormats(sourceVideos, includeAudio: false);
+                Dictionary<string, string?> joinVideoFilters = joinsVideos && !copyVideo
+                    ? await BuildJoinVideoFilters(sourceVideos)
+                    : new Dictionary<string, string?>();
+
                 double processedDuration = 0;
                 int segmentIndex = 0;
                 foreach (var segment in segments)
                 {
-                    // Use the actual file path from metadata when available, fall back to reconstructed path
-                    string inputFilePath;
-                    if (!string.IsNullOrEmpty(segment.FilePath) && File.Exists(segment.FilePath))
-                    {
-                        inputFilePath = segment.FilePath;
-                    }
-                    else
-                    {
-                        string inputGameFolder = StorageService.SanitizeGameNameForFolder(segment.Game);
-                        var segmentType = Enum.Parse<Content.ContentType>(segment.Type);
-                        string inputFolderName = FolderNames.GetVideoFolderName(segmentType);
-                        inputFilePath = PathUtils.Combine(videoFolder, inputFolderName, inputGameFolder, $"{segment.FileName}.mp4");
-                    }
+                    string inputFilePath = inputFilePaths[segmentIndex];
                     if (!File.Exists(inputFilePath))
                     {
                         Log.Information($"Input video file not found: {inputFilePath}");
@@ -117,8 +130,9 @@ namespace Segra.Backend.Media
 
                     List<string>? segmentTrackNames = perSegmentTrackNames[segmentIndex];
                     List<string>? targetLayout = Settings.Instance.ClipKeepSeparateAudioTracks ? unionAudioLayout : null;
+                    joinVideoFilters.TryGetValue(inputFilePath, out string? videoFilter);
 
-                    await ExtractClip(id, inputFilePath, tempFileName, segment.StartTime, segment.EndTime, segmentTrackNames, segment.MutedAudioTracks, segment.AudioTrackVolumes, targetLayout, progress =>
+                    await ExtractClip(id, inputFilePath, tempFileName, segment.StartTime, segment.EndTime, segmentTrackNames, segment.MutedAudioTracks, segment.AudioTrackVolumes, targetLayout, videoFilter, joinsVideos, copyVideo, webcams[segmentIndex], progress =>
                     {
                         double clampedProgress = Math.Min(progress, 1.0);
                         double currentProgress = (processedDuration + (clampedProgress * clipDuration)) / totalDuration * 95;
@@ -154,8 +168,7 @@ namespace Segra.Backend.Media
                     for (int i = 0; i < tempClipFiles.Count; i++)
                     {
                         var segment = extractedSegments[i];
-                        string segmentGameFolder = StorageService.SanitizeGameNameForFolder(segment.Game ?? "Unknown");
-                        string segmentOutputFolder = PathUtils.Combine(videoFolder, FolderNames.Clips, segmentGameFolder);
+                        string segmentOutputFolder = StorageService.GetOutputFolder(PathUtils.Combine(videoFolder, FolderNames.Clips), segment.Game);
                         Directory.CreateDirectory(segmentOutputFolder);
 
                         string outputFileName = $"{batchTimestamp}_segment-{i + 1:000}.mp4";
@@ -296,11 +309,10 @@ namespace Segra.Backend.Media
                     string cardError = ex.Message;
                     if (ex is FFmpegException ffEx)
                     {
-                        var (shortMessage, _) = FFmpegErrors.Describe(ffEx.ExitCode);
-                        cardError = shortMessage;
+                        cardError = FFmpegErrors.Summarize(ffEx);
                         _ = MessageService.ShowModal(
                             "Clip creation failed",
-                            FFmpegErrors.DescribeForUser(ffEx.ExitCode),
+                            FFmpegErrors.DescribeForUser(ffEx),
                             "error");
                     }
 
@@ -317,6 +329,147 @@ namespace Segra.Backend.Media
                 }
 
                 // Drop any cancellation marker for this clip in case it completed before the kill landed
+                lock (ProcessLock)
+                {
+                    CancelledClipIds.Remove(id);
+                }
+            }
+        }
+
+        // Joins whole sessions into a new session by stream copy only, since re-encoding hours of video
+        // would take too long. Each session's bookmarks move by the length of the sessions before it.
+        public static async Task MergeSessions(List<Content> sessions)
+        {
+            using var work = BackgroundWork.Begin();
+            int id = Guid.NewGuid().GetHashCode();
+            // For the progress card's thumbnail; outputType tells the frontend it isn't a clip
+            var segments = sessions.Select((session, i) => new Segment
+            {
+                Id = i,
+                Type = session.Type.ToString(),
+                ContentId = session.Id,
+                EndTime = session.Duration.TotalSeconds,
+                FileName = session.FileName,
+                FilePath = session.FilePath,
+                Game = session.Game
+            }).ToList();
+            Task SendProgress(double progress, string? error = null) =>
+                MessageService.SendFrontendMessage("ClipProgress", new { id, progress, segments, error, outputType = "Session" });
+
+            string? concatFilePath = null;
+            string? outputFilePath = null;
+            try
+            {
+                await SendProgress(0);
+                if (!await CanMergeWithoutReencoding(sessions))
+                {
+                    Log.Warning($"[Clip {id}] Sessions differ in video or audio format, not merging");
+                    await SendProgress(-1, "These sessions can't be merged without re-encoding");
+                    return;
+                }
+
+                long neededBytes = sessions.Sum(s => new FileInfo(s.FilePath).Length);
+                if (StorageService.GetContentDriveFreeBytes() is long freeBytes && freeBytes < neededBytes)
+                {
+                    await SendProgress(-1, "Not enough free disk space");
+                    _ = MessageService.ShowModal(
+                        "Merge failed",
+                        $"The merged session needs about {neededBytes / 1e9:F1} GB of free space on the drive your recordings are saved to.",
+                        "error");
+                    return;
+                }
+
+                Content first = sessions[0];
+                string outputFolder = StorageService.GetOutputFolder(PathUtils.Combine(Settings.Instance.ContentFolder, FolderNames.Sessions), first.Game);
+                Directory.CreateDirectory(outputFolder);
+                outputFilePath = GetUniqueOutputFilePath(PathUtils.Combine(outputFolder, $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4"));
+
+                concatFilePath = PathUtils.Combine(Path.GetTempPath(), $"concat_list_{Guid.NewGuid()}.txt");
+                await File.WriteAllLinesAsync(concatFilePath, sessions.Select(s => FFmpegService.BuildConcatListLine(s.FilePath)));
+
+                // The data track holds the old bookmark chapters; the merged bookmarks are embedded again below
+                string trackNameArgs = string.Concat((first.AudioTrackNames ?? []).Select((name, i) =>
+                    $"-metadata:s:a:{i} title=\"{name.Replace("\"", "\\\"")}\" "));
+                try
+                {
+                    await FFmpegService.RunWithProgress(id,
+                        $"-y -f concat -safe 0 -i \"{concatFilePath}\" -map 0 -map -0:d -c copy -map_chapters -1 {trackNameArgs}-avoid_negative_ts make_zero \"{outputFilePath}\"",
+                        sessions.Sum(s => s.Duration.TotalSeconds),
+                        progress => _ = SendProgress(Math.Min(progress, 1.0) * 95),
+                        process =>
+                        {
+                            lock (ProcessLock)
+                            {
+                                ActiveFFmpegProcesses[id] = new List<Process> { process };
+                            }
+                        });
+                }
+                finally
+                {
+                    lock (ProcessLock)
+                    {
+                        ActiveFFmpegProcesses.Remove(id);
+                    }
+                }
+
+                if (!File.Exists(outputFilePath))
+                    throw new Exception("Failed to create the merged session");
+                await EnsureFileReady(outputFilePath);
+                await SendProgress(97);
+
+                var bookmarks = new List<Bookmark>();
+                var matches = new List<GameMatch>();
+                TimeSpan offset = TimeSpan.Zero;
+                foreach (var session in sessions)
+                {
+                    bookmarks.AddRange(session.Bookmarks.Select(b => new Bookmark { Type = b.Type, Subtype = b.Subtype, Time = b.Time + offset }));
+                    matches.AddRange((session.Matches ?? []).Select(m => m.Shifted(offset)));
+                    offset += session.Duration;
+                }
+
+                string? sessionId = await ContentService.CreateMetadataFile(outputFilePath, Content.ContentType.Session, first.Game, bookmarks, igdbId: first.IgdbId, audioTrackNames: first.AudioTrackNames, audioTrackTypes: first.AudioTrackTypes, gameExePath: first.GameExePath, matches: matches);
+                await ContentService.CreateThumbnail(outputFilePath, Content.ContentType.Session, sessionId);
+                await ContentService.CreateWaveformFile(outputFilePath, Content.ContentType.Session, sessionId);
+                await SendProgress(99);
+
+                await SettingsService.LoadContentFromFolderIntoState(sendToFrontend: false);
+                await MessageService.SendStateToFrontend("Sessions merged");
+                await SendProgress(100);
+            }
+            catch (Exception ex)
+            {
+                bool wasCancelled;
+                lock (ProcessLock)
+                {
+                    wasCancelled = CancelledClipIds.Remove(id);
+                }
+
+                if (!string.IsNullOrEmpty(outputFilePath))
+                {
+                    SafeDelete(outputFilePath);
+                }
+
+                if (wasCancelled)
+                {
+                    Log.Information($"[Clip {id}] Session merge stopped due to user cancellation");
+                    return;
+                }
+
+                Log.Error(ex, $"[Clip {id}] Error merging sessions");
+                string cardError = ex.Message;
+                if (ex is FFmpegException ffEx)
+                {
+                    cardError = FFmpegErrors.Summarize(ffEx);
+                    _ = MessageService.ShowModal("Merge failed", FFmpegErrors.DescribeForUser(ffEx), "error");
+                }
+                await SendProgress(-1, cardError);
+            }
+            finally
+            {
+                if (!string.IsNullOrEmpty(concatFilePath))
+                {
+                    SafeDelete(concatFilePath);
+                }
                 lock (ProcessLock)
                 {
                     CancelledClipIds.Remove(id);
@@ -378,7 +531,8 @@ namespace Segra.Backend.Media
         }
 
         private static async Task ExtractClip(int clipId, string inputFilePath, string outputFilePath, double startTime, double endTime,
-                            List<string>? audioTrackNames, List<int>? mutedAudioTracks, Dictionary<int, double>? audioTrackVolumes, List<string>? targetAudioLayout, Action<double> progressCallback)
+                            List<string>? audioTrackNames, List<int>? mutedAudioTracks, Dictionary<int, double>? audioTrackVolumes, List<string>? targetAudioLayout,
+                            string? videoFilter, bool normalizeAudio, bool copyVideo, WebcamLayer? webcam, Action<double> progressCallback)
         {
             double duration = endTime - startTime;
             var settings = Settings.Instance;
@@ -388,8 +542,14 @@ namespace Segra.Backend.Media
             string presetArgs;
             // VAAPI needs the device named before the input and frames uploaded to it; empty otherwise.
             string hwDeviceArgs = "";
-            string hwFilterArgs = "";
-            if (settings.ClipEncoder.Equals("gpu", StringComparison.OrdinalIgnoreCase))
+            string? hwUploadFilter = null;
+            if (copyVideo)
+            {
+                videoCodec = "copy";
+                qualityArgs = "";
+                presetArgs = "";
+            }
+            else if (settings.ClipEncoder.Equals("gpu", StringComparison.OrdinalIgnoreCase))
             {
 #if !WINDOWS
                 // Our Linux ffmpeg only ships VAAPI hardware encoders, regardless of GPU vendor.
@@ -407,7 +567,7 @@ namespace Segra.Backend.Media
                     qualityArgs = $"-rc_mode CQP -qp {settings.ClipQualityGpu}";
                     presetArgs = "";
                     hwDeviceArgs = $"-vaapi_device {vaapiNode} ";
-                    hwFilterArgs = "-vf \"format=nv12,hwupload\" ";
+                    hwUploadFilter = "format=nv12,hwupload";
                 }
                 else
                 {
@@ -447,8 +607,10 @@ namespace Segra.Backend.Media
 
                         // AMF uses -rc cqp (Constant QP) rate control with -qp_i, -qp_p for quality control
                         qualityArgs = $"-rc cqp -qp_i {settings.ClipQualityGpu} -qp_p {settings.ClipQualityGpu}";
-                        // Frontend sends AMD AMF usage modes directly: quality, transcoding, lowlatency, ultralowlatency
-                        presetArgs = $"-usage {settings.ClipPreset}";
+                        // "quality" is an AMF quality preset, not a usage mode
+                        presetArgs = settings.ClipPreset == "quality"
+                            ? "-usage transcoding -quality quality"
+                            : $"-usage {settings.ClipPreset}";
                         break;
 
                     case GpuVendor.Intel:
@@ -492,13 +654,14 @@ namespace Segra.Backend.Media
                 presetArgs = $"-preset {settings.ClipPreset}";
             }
 
-            string fpsArg = settings.ClipFps > 0 ? $"-r {settings.ClipFps}" : "";
+            string fpsArg = settings.ClipFps > 0 && !copyVideo ? $"-r {settings.ClipFps}" : "";
 
             // Build audio mapping, filter, and metadata based on per-segment muted tracks
             string mapArgs = "";
             string metadataArgs = "";
             string filterArgs = "";
             string extraInputArgs = "";
+            int extraInputCount = 0;
 
             if (targetAudioLayout != null && targetAudioLayout.Count > 0)
             {
@@ -532,7 +695,7 @@ namespace Segra.Backend.Media
                 {
                     for (int j = 1; j < targetAudioLayout.Count; j++)
                     {
-                        int srcIdx = audioTrackNames!.FindIndex(n => string.Equals(n, targetAudioLayout[j], StringComparison.OrdinalIgnoreCase));
+                        int srcIdx = FindTrack(audioTrackNames!, targetAudioLayout[j], NameOccurrence(targetAudioLayout, j));
                         if (srcIdx > 0 && (mutedAudioTracks == null || !mutedAudioTracks.Contains(srcIdx)))
                             indivSourceMap[j] = srcIdx;
                     }
@@ -589,6 +752,11 @@ namespace Segra.Backend.Media
                     filterParts.Add($"{available[0].Dequeue()}{volFilter}[out_a0]");
                     mapParts.Add("-map \"[out_a0]\"");
                 }
+                else if (enabledSourceTracks.Count == 0 && mutedAudioTracks?.Contains(0) != true)
+                {
+                    filterParts.Add($"[0:a:0]{WithAtrim(GetVolumeFilter(audioTrackVolumes, 0), durationStr)}[out_a0]");
+                    mapParts.Add("-map \"[out_a0]\"");
+                }
                 else if (enabledSourceTracks.Count == 0)
                 {
                     extraInputParts.Add(silenceInput);
@@ -623,7 +791,7 @@ namespace Segra.Backend.Media
                         }
                     }
                     string inputs = string.Join("", mixInputLabels);
-                    filterParts.Add($"{inputs}amix=inputs={enabledSourceTracks.Count}:duration=longest,{atrim}[out_a0]");
+                    filterParts.Add($"{inputs}amix=inputs={enabledSourceTracks.Count}:duration=longest:normalize=0,{atrim}[out_a0]");
                     mapParts.Add("-map \"[out_a0]\"");
                 }
                 metaParts.Add($"-metadata:s:a:0 title=\"{targetAudioLayout[0]}\"");
@@ -649,6 +817,7 @@ namespace Segra.Backend.Media
 
                 filterArgs = filterParts.Count > 0 ? $"-filter_complex \"{string.Join(";", filterParts)}\" " : "";
                 extraInputArgs = extraInputParts.Count > 0 ? string.Join(" ", extraInputParts) + " " : "";
+                extraInputCount = extraInputParts.Count;
                 mapArgs = string.Join(" ", mapParts) + " ";
                 metadataArgs = string.Join(" ", metaParts) + " ";
             }
@@ -719,10 +888,25 @@ namespace Segra.Backend.Media
                             else
                             {
                                 string allInputs = string.Join("", mixInputLabels);
-                                filterPartsList.Add($"{allInputs}amix=inputs={enabledTracks.Count}:duration=longest[mix]");
+                                filterPartsList.Add($"{allInputs}amix=inputs={enabledTracks.Count}:duration=longest:normalize=0[mix]");
                                 filterArgs = $"-filter_complex \"{string.Join(";", filterPartsList)}\" ";
                                 mapArgs = "-map 0:v:0 -map \"[mix]\" ";
                             }
+                        }
+
+                        metadataArgs = "-metadata:s:a:0 title=\"Full Mix\" ";
+                    }
+                    else
+                    {
+                        double fullMixVol = mutedAudioTracks?.Contains(0) == true ? 0 : GetTrackVolume(audioTrackVolumes, 0);
+                        if (Math.Abs(fullMixVol - 1.0) > 0.001)
+                        {
+                            filterArgs = $"-filter_complex \"[0:a:0]volume={fullMixVol.ToString(CultureInfo.InvariantCulture)}[vol_0]\" ";
+                            mapArgs = "-map 0:v:0 -map \"[vol_0]\" ";
+                        }
+                        else
+                        {
+                            mapArgs = "-map 0:v:0 -map 0:a:0 ";
                         }
 
                         metadataArgs = "-metadata:s:a:0 title=\"Full Mix\" ";
@@ -741,12 +925,30 @@ namespace Segra.Backend.Media
             // each temp clip's per-slot sample rate depends on whether the slot got real audio or silence.
             // The concat demuxer then uses the first clip's stream params for subsequent clips, playing
             // mismatched samples at the wrong rate (the reported "shrunken audio").
-            string audioRateArg = targetAudioLayout != null ? "-ar 48000 " : "";
-            string hwDecodeArgs = await BuildHwDecodeArgs(inputFilePath);
+            // Clips joined from different videos can differ the same way, and in channel count.
+            string audioRateArg = normalizeAudio ? "-ar 48000 -ac 2 " : targetAudioLayout != null ? "-ar 48000 " : "";
+            string videoFilterChain = string.Join(",", new[] { videoFilter, hwUploadFilter }.Where(f => !string.IsNullOrEmpty(f)));
+            string videoFilterArgs = videoFilterChain.Length > 0 ? $"-vf \"{videoFilterChain}\" " : "";
+
+            // The webcam is drawn into the video graph, so the video moves from -vf into -filter_complex
+            string webcamInputArgs = "";
+            if (webcam != null && !copyVideo && await BuildWebcamOverlay(webcam, inputFilePath, startTime, duration, 1 + extraInputCount) is { } overlay)
+            {
+                webcamInputArgs = overlay.InputArgs;
+                string videoGraph = overlay.Graph + (videoFilterChain.Length > 0 ? $",{videoFilterChain}" : "") + "[vout]";
+                filterArgs = filterArgs.Length > 0
+                    ? filterArgs.Replace("-filter_complex \"", $"-filter_complex \"{videoGraph};")
+                    : $"-filter_complex \"{videoGraph}\" ";
+                mapArgs = mapArgs.Length > 0
+                    ? mapArgs.Replace("-map 0:v:0", "-map \"[vout]\"")
+                    : "-map \"[vout]\" -map 0:a:0? ";
+                videoFilterArgs = "";
+            }
+            string hwDecodeArgs = copyVideo ? "" : await BuildHwDecodeArgs(inputFilePath);
             string BuildArguments(string decodeArgs) =>
                              $"-y {decodeArgs}{hwDeviceArgs}-ss {startTime.ToString(CultureInfo.InvariantCulture)} -t {duration.ToString(CultureInfo.InvariantCulture)} " +
-                             $"-i \"{inputFilePath}\" {extraInputArgs}{filterArgs}{mapArgs}{hwFilterArgs}-c:v {videoCodec} {presetArgs} {qualityArgs} {fpsArg} " +
-                             $"-c:a aac -b:a {settings.ClipAudioQuality} {audioRateArg}{metadataArgs}-t {duration.ToString(CultureInfo.InvariantCulture)} -movflags +faststart \"{outputFilePath}\"";
+                             $"-i \"{inputFilePath}\" {extraInputArgs}{webcamInputArgs}{filterArgs}{mapArgs}{videoFilterArgs}-c:v {videoCodec} {presetArgs} {qualityArgs} {fpsArg} " +
+                             $"-c:a aac -b:a {settings.ClipAudioQuality} {audioRateArg}{metadataArgs}-map_chapters -1 -t {duration.ToString(CultureInfo.InvariantCulture)} -movflags +faststart \"{outputFilePath}\"";
             string arguments = BuildArguments(hwDecodeArgs);
             Log.Information("Extracting clip");
             Log.Information($"FFmpeg arguments: {arguments}");
@@ -818,19 +1020,128 @@ namespace Segra.Backend.Media
             }
         }
 
+        /// <summary>
+        /// Whether merging these whole videos can skip re-encoding. Sessions are copied entirely, so
+        /// their audio tracks must match as well; other videos only copy their video.
+        /// </summary>
+        public static async Task<bool> CanMergeWithoutReencoding(List<Content> contents)
+        {
+            List<string> paths = contents.Select(c => c.FilePath).ToList();
+            if (contents.Count < 2) return false;
+            if (contents.Any(c => c.Type != Content.ContentType.Session))
+                return await HaveSameStreamFormats(paths, includeAudio: false);
+
+            // Tracks are matched by device name everywhere else, so a different device is a different track
+            List<string> firstTrackNames = contents[0].AudioTrackNames ?? [];
+            return contents.All(c => (c.AudioTrackNames ?? []).SequenceEqual(firstTrackNames, StringComparer.OrdinalIgnoreCase))
+                && await HaveSameStreamFormats(paths, includeAudio: true);
+        }
+
+        // Copied streams are decoded with the first file's headers, so they must match byte for byte
+        private static async Task<bool> HaveSameStreamFormats(List<string> inputFilePaths, bool includeAudio)
+        {
+            StreamFormats? first = null;
+            foreach (string inputFilePath in inputFilePaths)
+            {
+                StreamFormats? formats = await GetStreamFormats(inputFilePath);
+                if (formats == null) return false;
+                first ??= formats;
+                if (!formats.Video.SequenceEqual(first.Video) || (includeAudio && !formats.Audio.SequenceEqual(first.Audio)))
+                    return false;
+            }
+            return first != null;
+        }
+
+        private static async Task<StreamFormats?> GetStreamFormats(string filePath)
+        {
+            string key;
+            try
+            {
+                var info = new FileInfo(filePath);
+                key = $"{filePath}|{info.Length}|{info.LastWriteTimeUtc.Ticks}";
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+
+            if (StreamFormatsCache.TryGetValue(key, out StreamFormats? cached))
+                return cached;
+
+            StreamFormats? formats = await Mp4BoxReader.ReadStreamFormatsAsync(filePath);
+            StreamFormatsCache[key] = formats;
+            return formats;
+        }
+
+        // Scales every video to the largest size, and tone maps HDR ones when they're mixed with SDR
+        private static async Task<Dictionary<string, string?>> BuildJoinVideoFilters(List<string> inputFilePaths)
+        {
+            var formats = new Dictionary<string, (int Width, int Height, bool IsHdr)?>(StringComparer.OrdinalIgnoreCase);
+            foreach (string inputFilePath in inputFilePaths)
+            {
+                formats[inputFilePath] = await FFmpegService.GetVideoFormat(inputFilePath);
+            }
+
+            var filters = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+            var known = formats.Values.Where(f => f.HasValue).Select(f => f!.Value).ToList();
+            if (known.Count == 0) return filters;
+
+            var largest = known.MaxBy(f => f.Width * f.Height);
+            bool sameSize = known.Count == formats.Count && known.All(f => f.Width == largest.Width && f.Height == largest.Height);
+            bool mixedHdr = known.Any(f => f.IsHdr) && known.Any(f => !f.IsHdr);
+
+            foreach (var (inputFilePath, format) in formats)
+            {
+                var parts = new List<string>();
+                if (mixedHdr && format?.IsHdr == true)
+                    parts.Add(FFmpegService.BuildHdrToSdrFilter());
+                if (!sameSize)
+                    parts.Add($"scale={largest.Width}:{largest.Height}:force_original_aspect_ratio=decrease:force_divisible_by=2," +
+                              $"pad={largest.Width}:{largest.Height}:-1:-1,setsar=1");
+                filters[inputFilePath] = parts.Count > 0 ? string.Join(",", parts) : null;
+            }
+            return filters;
+        }
+
         private static List<string>? BuildUnionAudioLayout(List<List<string>?> perSegmentTrackNames)
         {
             var union = new List<string> { "Full Mix" };
             foreach (var trackNames in perSegmentTrackNames)
             {
                 if (trackNames == null) continue;
-                foreach (var name in trackNames.Skip(1))
+                for (int i = 1; i < trackNames.Count; i++)
                 {
-                    if (!union.Any(u => string.Equals(u, name, StringComparison.OrdinalIgnoreCase)))
-                        union.Add(name);
+                    if (FindTrack(union, trackNames[i], NameOccurrence(trackNames, i)) < 0)
+                        union.Add(trackNames[i]);
                 }
             }
             return union.Count > 1 ? union : null;
+        }
+
+        // Names can repeat (default mic and speakers are both "Default Device"), so tracks match by name and occurrence
+        private static int NameOccurrence(List<string> trackNames, int index)
+        {
+            int occurrence = 0;
+            for (int i = 1; i < index; i++)
+            {
+                if (string.Equals(trackNames[i], trackNames[index], StringComparison.OrdinalIgnoreCase))
+                    occurrence++;
+            }
+            return occurrence;
+        }
+
+        // Skips the full mix at index 0
+        private static int FindTrack(List<string> trackNames, string name, int occurrence)
+        {
+            for (int i = 1; i < trackNames.Count; i++)
+            {
+                if (!string.Equals(trackNames[i], name, StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (occurrence == 0)
+                    return i;
+                occurrence--;
+            }
+            return -1;
         }
 
         private static List<string>? BuildUnionAudioTrackTypes(List<string>? unionNames, List<List<string>?> sourceNames, List<List<string>?> sourceTypes)
@@ -838,13 +1149,13 @@ namespace Segra.Backend.Media
             if (unionNames == null) return null;
 
             var unionTypes = new List<string>(unionNames.Count) { "mix" };
-            foreach (var unionName in unionNames.Skip(1))
+            for (int unionIndex = 1; unionIndex < unionNames.Count; unionIndex++)
             {
+                int occurrence = NameOccurrence(unionNames, unionIndex);
                 string? type = null;
                 for (int sourceIndex = 0; sourceIndex < sourceNames.Count; sourceIndex++)
                 {
-                    int trackIndex = sourceNames[sourceIndex]?.FindIndex(name =>
-                        string.Equals(name, unionName, StringComparison.OrdinalIgnoreCase)) ?? -1;
+                    int trackIndex = sourceNames[sourceIndex] is { } names ? FindTrack(names, unionNames[unionIndex], occurrence) : -1;
                     if (trackIndex >= 0 && sourceTypes[sourceIndex] != null && trackIndex < sourceTypes[sourceIndex]!.Count)
                     {
                         type = sourceTypes[sourceIndex]![trackIndex];
@@ -860,12 +1171,16 @@ namespace Segra.Backend.Media
             return unionTypes;
         }
 
+        // Library content plus the session being recorded, when it was opened
+        private static IEnumerable<Content> SourceContent() =>
+            MessageService.LiveContent is Content live ? AppState.Instance.Content.Append(live) : AppState.Instance.Content;
+
         private static List<string>? GetSourceAudioTrackNames(Segment segment)
         {
             try
             {
                 var contentType = Enum.Parse<Content.ContentType>(segment.Type);
-                var source = AppState.Instance.Content.FirstOrDefault(c =>
+                var source = SourceContent().FirstOrDefault(c =>
                     c.Type == contentType &&
                     (!string.IsNullOrEmpty(segment.FilePath)
                         ? string.Equals(PathUtils.Normalize(c.FilePath), PathUtils.Normalize(segment.FilePath), StringComparison.OrdinalIgnoreCase)
@@ -889,7 +1204,7 @@ namespace Segra.Backend.Media
             try
             {
                 var contentType = Enum.Parse<Content.ContentType>(segment.Type);
-                var source = AppState.Instance.Content.FirstOrDefault(c =>
+                var source = SourceContent().FirstOrDefault(c =>
                     c.Type == contentType &&
                     (!string.IsNullOrEmpty(segment.FilePath)
                         ? string.Equals(PathUtils.Normalize(c.FilePath), PathUtils.Normalize(segment.FilePath), StringComparison.OrdinalIgnoreCase)
@@ -911,7 +1226,7 @@ namespace Segra.Backend.Media
             try
             {
                 var contentType = Enum.Parse<Content.ContentType>(segment.Type);
-                var source = AppState.Instance.Content.FirstOrDefault(c =>
+                var source = SourceContent().FirstOrDefault(c =>
                     c.Type == contentType &&
                     (!string.IsNullOrEmpty(segment.FilePath)
                         ? string.Equals(PathUtils.Normalize(c.FilePath), PathUtils.Normalize(segment.FilePath), StringComparison.OrdinalIgnoreCase)
@@ -924,6 +1239,53 @@ namespace Segra.Backend.Media
                 Log.Warning($"Failed to read source game exe path: {ex.Message}");
                 return null;
             }
+        }
+
+        private static WebcamLayer? GetVisibleWebcam(Segment segment)
+        {
+            try
+            {
+                var contentType = Enum.Parse<Content.ContentType>(segment.Type);
+                var webcam = SourceContent().FirstOrDefault(c =>
+                    c.Type == contentType &&
+                    (!string.IsNullOrEmpty(segment.FilePath)
+                        ? string.Equals(PathUtils.Normalize(c.FilePath), PathUtils.Normalize(segment.FilePath), StringComparison.OrdinalIgnoreCase)
+                        : string.Equals(c.FileName, segment.FileName, StringComparison.OrdinalIgnoreCase)))?.Webcam;
+
+                return webcam != null && !webcam.Hidden && File.Exists(webcam.FilePath) ? webcam : null;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to read the source webcam layer: {ex.Message}");
+                return null;
+            }
+        }
+
+        // Scales the webcam into its 16:9 box (the same placement as the editor) and overlays it
+        private static async Task<(string InputArgs, string Graph)?> BuildWebcamOverlay(WebcamLayer webcam, string inputFilePath, double startTime, double duration, int inputIndex)
+        {
+            if (await FFmpegService.GetVideoFormat(inputFilePath) is not { } format)
+                return null;
+
+            static int Even(double value) => Math.Max(2, (int)Math.Round(value / 2) * 2);
+            // One global layout, the same one the editor shows
+            var settings = Settings.Instance;
+            int width = Even(format.Width * Math.Clamp(settings.WebcamSize, 5, 50) / 100.0);
+            int height = Even(Math.Min(width * 9 / 16.0, format.Height));
+            int x = (int)Math.Clamp(Math.Round(format.Width * settings.WebcamX / 100), 0, format.Width - width);
+            int y = (int)Math.Clamp(Math.Round(format.Height * settings.WebcamY / 100), 0, format.Height - height);
+
+            // A webcam that starts after the clip does is delayed to its place
+            double webcamStart = startTime - webcam.Offset;
+            double delay = Math.Max(0, -webcamStart);
+            string inputArgs = $"-ss {Math.Max(0, webcamStart).ToString(CultureInfo.InvariantCulture)} -t {duration.ToString(CultureInfo.InvariantCulture)} -i \"{webcam.FilePath}\" ";
+            // Rounded corners, radius 6% of the height (matches the editor)
+            int r = Math.Max(1, (int)Math.Round(height * 0.06));
+            string corners = $"format=yuva420p,geq=lum='p(X,Y)':cb='p(X,Y)':cr='p(X,Y)':a='if(gt(pow(max(max({r}-X,X-(W-1-{r})),0),2)+pow(max(max({r}-Y,Y-(H-1-{r})),0),2),{r}*{r}),0,255)',";
+            string graph = $"[{inputIndex}:v:0]scale={width}:{height}:force_original_aspect_ratio=increase,crop={width}:{height},setsar=1,{corners}" +
+                           $"setpts=PTS-STARTPTS+{delay.ToString(CultureInfo.InvariantCulture)}/TB[cam];" +
+                           $"[0:v:0][cam]overlay={x}:{y}:eof_action=pass:format=auto";
+            return (inputArgs, graph);
         }
 
         private static void SafeDelete(string path)

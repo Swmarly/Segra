@@ -7,7 +7,7 @@ namespace Segra.Backend.Platform.Linux
     /// <summary>Linux has no portable, cross-desktop tray API this milestone, so the tray is a no-op.</summary>
     internal sealed class LinuxTrayIcon : ITrayIcon
     {
-        public void Initialize(Action onOpen, Action onResetWindowSize, Action onExit, Func<bool> isWindowOpen) { }
+        public void Initialize(TrayActions actions) { }
         public void SetRecording(bool recording) { }
     }
 
@@ -22,7 +22,6 @@ namespace Segra.Backend.Platform.Linux
     {
         public List<AudioDevice> GetInputDevices() => Enumerate("sources");
         public List<AudioDevice> GetOutputDevices() => Enumerate("sinks");
-        public List<AudioDevice> GetProcessAudioSources() => [];
         public IPlatformWatcher CreateWatcher() => new NoopWatcher();
 
         // Enumerate PipeWire/PulseAudio endpoints via `pactl`. We deliberately do NOT prepend a
@@ -38,7 +37,9 @@ namespace Segra.Backend.Platform.Linux
                 // `list short` exposes only the node name (e.g. alsa_output.pci-...), not a
                 // human-readable one. The long form gives both: Name (a stable node id we keep as
                 // the device Id) and Description (the friendly name shown in the UI).
-                string output = LinuxProcess.RunCapture("pactl", $"list {kind}", onHost: true);
+                string output = RunPactl($"list {kind}");
+                if (output.Length == 0)
+                    Log.Warning($"pactl listed no audio {kind}");
 
                 string? nodeName = null;
                 string? description = null;
@@ -77,6 +78,18 @@ namespace Segra.Backend.Platform.Linux
             }
 
             return devices;
+        }
+
+        // Without a microphone, the default source falls back to a speaker monitor
+        public static bool DefaultSourceIsMonitor() =>
+            RunPactl("get-default-source").Trim().EndsWith(".monitor", StringComparison.Ordinal);
+
+        // pactl ships in the Flatpak runtime, so the host's (often missing on NixOS) is only a fallback.
+        // LC_ALL=C keeps the output in English, which the parsing relies on.
+        private static string RunPactl(string args)
+        {
+            string output = LinuxProcess.RunCapture("env", $"LC_ALL=C pactl {args}");
+            return output.Length > 0 || !FlatpakHost.IsFlatpak ? output : LinuxProcess.RunCapture("env", $"LC_ALL=C pactl {args}", onHost: true);
         }
     }
 
@@ -143,7 +156,15 @@ namespace Segra.Backend.Platform.Linux
                     bool isPrimary = m.Groups["primary"].Success;
                     int w = int.Parse(m.Groups["w"].Value);
                     int h = int.Parse(m.Groups["h"].Value);
-                    displays.Add(new Display { DeviceName = name, DeviceId = name, IsPrimary = isPrimary, IsHdr = false });
+                    displays.Add(new Display
+                    {
+                        DeviceName = name,
+                        DeviceId = name,
+                        IsPrimary = isPrimary,
+                        IsHdr = false,
+                        Width = w,
+                        Height = h
+                    });
                     if (h > maxHeight) maxHeight = h;
                     if (firstW == 0) { firstW = w; firstH = h; }
                     if (isPrimary) { primaryW = w; primaryH = h; }
@@ -156,7 +177,15 @@ namespace Segra.Backend.Platform.Linux
 
             if (displays.Count == 0)
             {
-                displays.Add(new Display { DeviceName = "Display", DeviceId = "default", IsPrimary = true, IsHdr = false });
+                displays.Add(new Display
+                {
+                    DeviceName = "Display",
+                    DeviceId = "default",
+                    IsPrimary = true,
+                    IsHdr = false,
+                    Width = DefaultWidth,
+                    Height = DefaultHeight
+                });
                 maxHeight = DefaultHeight; primaryW = DefaultWidth; primaryH = DefaultHeight;
             }
             else if (primaryW == 0)
@@ -319,7 +348,7 @@ namespace Segra.Backend.Platform.Linux
     /// <summary>Small helpers for launching Linux CLI tools.</summary>
     internal static class LinuxProcess
     {
-        // Desktop-integration tools (zenity, pactl, xrandr, xclip) aren't in the runtime; run them on the host.
+        // Desktop-integration tools (zenity, xrandr, xclip) aren't in the runtime; run them on the host.
         private static ProcessStartInfo StartInfo(string file, string args, bool onHost) =>
             onHost && FlatpakHost.IsFlatpak
                 ? new ProcessStartInfo("flatpak-spawn", $"--host {FlatpakHost.DirectoryArg} {file} {args}")
@@ -350,12 +379,18 @@ namespace Segra.Backend.Platform.Linux
 
                 using var proc = Process.Start(psi);
                 if (proc == null) return "";
-                // Drain stderr concurrently, or a tool that fills the stderr pipe buffer would deadlock.
+                // Drain both pipes concurrently, or a tool that fills one pipe buffer would deadlock.
+                var outTask = proc.StandardOutput.ReadToEndAsync();
                 var errTask = proc.StandardError.ReadToEndAsync();
-                string output = proc.StandardOutput.ReadToEnd();
+                // Some callers are on the recording start path, so a hung tool must not block forever
+                if (!proc.WaitForExit(10000))
+                {
+                    proc.Kill(entireProcessTree: true);
+                    Log.Warning($"'{file} {args}' did not finish within 10 s");
+                    return "";
+                }
                 errTask.GetAwaiter().GetResult();
-                proc.WaitForExit(10000);
-                return output;
+                return outTask.GetAwaiter().GetResult();
             }
             catch (Exception ex)
             {
@@ -388,5 +423,16 @@ namespace Segra.Backend.Platform.Linux
                 return "";
             }
         }
+    }
+
+    /// <summary>
+    /// No-op on Linux for now: PCM streaming targets Windows, where it makes Segra's own audio
+    /// capturable as "application audio" (Discord/OBS). The webview path is used as-is elsewhere.
+    /// </summary>
+    internal sealed class LinuxAudioStreamPlayer : IAudioStreamPlayer
+    {
+        public void Start(int sampleRate, int channels) { }
+        public void Write(byte[] pcmData) { }
+        public void Flush() { }
     }
 }

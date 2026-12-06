@@ -2,6 +2,7 @@ using Serilog;
 using Segra.Backend.App;
 using Segra.Backend.Shared;
 using Segra.Backend.Platform;
+using Segra.Backend.Recorder;
 using System.Text.Json.Serialization;
 using static Segra.Backend.Shared.GeneralUtils;
 
@@ -15,20 +16,25 @@ namespace Segra.Backend.Core.Models
         private GpuVendor _gpuVendor = GpuVendor.Unknown;
         private PreRecording? _preRecording = null;
         private Recording? _recording = null;
+        private bool _alwaysOnBufferActive = false;
+        private int _finishingRecordings = 0;
         private bool _hasLoadedObs = false;
         private List<Content> _content = [];
 
         private List<AudioDevice> _inputDevices = [];
         private List<AudioDevice> _outputDevices = [];
-        private List<AudioDevice> _processAudioSources = [];
         private List<Display> _displays = [];
+        private List<Webcam> _webcams = [];
         private List<Codec> _codecs = [];
         private List<OBSVersion> _availableOBSVersions = [];
         private bool _isCheckingForUpdates = false;
         private int _maxDisplayHeight = 1080;
+        private int _maxAudioTracks = 6;
         private double _currentFolderSizeGb = 0;
         private double? _recordingDriveUsedGb = null;
         private double? _recordingDriveFreeGb = null;
+        private HotkeyBrokerStatus? _hotkeyBroker;
+        private bool _hotkeysNeedInputGroup;
 
         private IPlatformWatcher? _deviceWatcher;
         private IPlatformWatcher? _displayWatcher;
@@ -46,6 +52,7 @@ namespace Segra.Backend.Core.Models
 
             UpdateAudioDevices();
             UpdateDisplays();
+            _ = Task.Run(UpdateWebcams);
         }
 
         [JsonPropertyName("gpuVendor")]
@@ -61,6 +68,9 @@ namespace Segra.Backend.Core.Models
                 }
             }
         }
+
+        [JsonPropertyName("integratedGpuVendors")]
+        public List<string> IntegratedGpuVendors => GetIntegratedGpuVendors();
 
         [JsonPropertyName("preRecording")]
         public PreRecording? PreRecording
@@ -86,8 +96,38 @@ namespace Segra.Backend.Core.Models
                 {
                     _recording = value;
                     SendToFrontend("State update: Recording");
+                    DiscordPresenceService.Refresh();
                 }
             }
+        }
+
+        [JsonPropertyName("alwaysOnBufferActive")]
+        public bool AlwaysOnBufferActive
+        {
+            get => _alwaysOnBufferActive;
+            set
+            {
+                if (_alwaysOnBufferActive != value)
+                {
+                    _alwaysOnBufferActive = value;
+                    SendToFrontend("State update: AlwaysOnBufferActive");
+                }
+            }
+        }
+
+        [JsonPropertyName("isFinishingRecording")]
+        public bool IsFinishingRecording => Volatile.Read(ref _finishingRecordings) > 0;
+
+        public void BeginFinishingRecording()
+        {
+            Interlocked.Increment(ref _finishingRecordings);
+            SendToFrontend("State update: IsFinishingRecording");
+        }
+
+        public void EndFinishingRecording()
+        {
+            Interlocked.Decrement(ref _finishingRecordings);
+            SendToFrontend("State update: IsFinishingRecording");
         }
 
         [JsonPropertyName("hasLoadedObs")]
@@ -146,20 +186,6 @@ namespace Segra.Backend.Core.Models
             }
         }
 
-        [JsonPropertyName("processAudioSources")]
-        public List<AudioDevice> ProcessAudioSources
-        {
-            get => _processAudioSources;
-            set
-            {
-                if (_processAudioSources != value)
-                {
-                    _processAudioSources = value;
-                    SendToFrontend("State update: ProcessAudioSources");
-                }
-            }
-        }
-
         [JsonPropertyName("displays")]
         public List<Display> Displays
         {
@@ -174,6 +200,29 @@ namespace Segra.Backend.Core.Models
             }
         }
 
+        [JsonPropertyName("webcams")]
+        public List<Webcam> Webcams => _webcams;
+
+        public void UpdateWebcams()
+        {
+#if WINDOWS
+            try
+            {
+                var webcams = ObsKit.NET.Sources.WebcamCapture.ListDevices()
+                    .Select(d => new Webcam(d.Name, d.DeviceId))
+                    .ToList();
+                if (webcams.SequenceEqual(_webcams)) return;
+                _webcams = webcams;
+                Log.Information($"Webcams: {string.Join(", ", webcams.Select(w => w.Name))}");
+                SendToFrontend("State update: Webcams");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to list webcams: {ex.Message}");
+            }
+#endif
+        }
+
         [JsonPropertyName("maxDisplayHeight")]
         public int MaxDisplayHeight
         {
@@ -184,6 +233,20 @@ namespace Segra.Backend.Core.Models
                 {
                     _maxDisplayHeight = value;
                     SendToFrontend("State update: MaxDisplayHeight");
+                }
+            }
+        }
+
+        [JsonPropertyName("maxAudioTracks")]
+        public int MaxAudioTracks
+        {
+            get => _maxAudioTracks;
+            set
+            {
+                if (_maxAudioTracks != value)
+                {
+                    _maxAudioTracks = value;
+                    SendToFrontend("State update: MaxAudioTracks");
                 }
             }
         }
@@ -226,6 +289,36 @@ namespace Segra.Backend.Core.Models
                 {
                     _isCheckingForUpdates = value;
                     SendToFrontend("State update: IsCheckingForUpdates");
+                }
+            }
+        }
+
+        // Null where the elevated-hotkey helper does not exist (Linux); the frontend hides the row.
+        [JsonPropertyName("hotkeyBroker")]
+        public HotkeyBrokerStatus? HotkeyBroker
+        {
+            get => _hotkeyBroker;
+            set
+            {
+                if (_hotkeyBroker != value)
+                {
+                    _hotkeyBroker = value;
+                    SendToFrontend("State update: HotkeyBroker");
+                }
+            }
+        }
+
+        // Linux Wayland: keyboards exist in /dev/input but aren't readable, so hotkeys only work in X11 windows
+        [JsonPropertyName("hotkeysNeedInputGroup")]
+        public bool HotkeysNeedInputGroup
+        {
+            get => _hotkeysNeedInputGroup;
+            set
+            {
+                if (_hotkeysNeedInputGroup != value)
+                {
+                    _hotkeysNeedInputGroup = value;
+                    SendToFrontend("State update: HotkeysNeedInputGroup");
                 }
             }
         }
@@ -277,6 +370,15 @@ namespace Segra.Backend.Core.Models
         [JsonPropertyName("cacheFolder")]
         public string CacheFolder => FolderNames.CacheFolder.Replace("\\", "/");
 
+        // Lets the frontend hide what Linux lacks (a tray, per-process game audio capture)
+        [JsonPropertyName("platform")]
+        public string PlatformName => OperatingSystem.IsWindows() ? "windows" : "linux";
+
+        // On Wayland the desktop's screen-share dialog picks the captured screen, not the monitor setting
+        [JsonPropertyName("usesScreenSharePicker")]
+        public bool UsesScreenSharePicker =>
+            !OperatingSystem.IsWindows() && !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
+
         public void UpdateAudioDevices()
         {
             List<AudioDevice> inputDevices = PlatformServices.Audio.GetInputDevices();
@@ -291,12 +393,6 @@ namespace Segra.Backend.Core.Models
                 _outputDevices = outputDevices;
             }
 
-            List<AudioDevice> processAudioSources = PlatformServices.Audio.GetProcessAudioSources();
-            if (!Enumerable.SequenceEqual(_processAudioSources, processAudioSources))
-            {
-                _processAudioSources = processAudioSources;
-            }
-
             Log.Information("Audio devices");
             Log.Information("-------------");
             foreach (AudioDevice device in InputDevices)
@@ -307,10 +403,6 @@ namespace Segra.Backend.Core.Models
             foreach (AudioDevice device in OutputDevices)
             {
                 Log.Information($"Output device: {device.Name} {device.Id}");
-            }
-            foreach (AudioDevice process in ProcessAudioSources)
-            {
-                Log.Information($"Process audio source: {process.Name} {process.Id}");
             }
             Log.Information("-------------");
 
@@ -383,7 +475,11 @@ namespace Segra.Backend.Core.Models
         {
             _audioDeviceDebounceTimer?.Dispose();
             _audioDeviceDebounceTimer = new System.Threading.Timer(
-                _ => UpdateAudioDevices(),
+                _ =>
+                {
+                    try { UpdateAudioDevices(); UpdateWebcams(); }
+                    catch (Exception ex) { Log.Error(ex, "Failed to update audio devices"); }
+                },
                 null,
                 DebounceDelayMs,
                 Timeout.Infinite
@@ -394,7 +490,11 @@ namespace Segra.Backend.Core.Models
         {
             _displayDebounceTimer?.Dispose();
             _displayDebounceTimer = new System.Threading.Timer(
-                _ => UpdateDisplays(),
+                _ =>
+                {
+                    try { UpdateDisplays(); }
+                    catch (Exception ex) { Log.Error(ex, "Failed to update displays"); }
+                },
                 null,
                 DebounceDelayMs,
                 Timeout.Infinite
@@ -407,6 +507,7 @@ namespace Segra.Backend.Core.Models
             if (hasChanged)
             {
                 SendToFrontend("Display change detected");
+                OBSService.SyncAlwaysOnBuffer();
             }
         }
     }

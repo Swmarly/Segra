@@ -1,15 +1,17 @@
-import { useState, useEffect, useMemo } from 'react';
+import { useState, useEffect, useMemo, KeyboardEvent } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { FolderInput } from 'lucide-react';
 import { Settings as SettingsType } from '../../Models/types';
 import { sendMessageToBackend } from '../../Utils/MessageUtils';
+import { clampInt } from '../../Utils/NumberUtils';
 import { useModal } from '../../Context/ModalContext';
 import ConfirmationModal from '../ConfirmationModal';
 import Button from '../Button';
 import MigrationFlow from '../MigrationFlow';
 import { useAppState } from '../../Context/AppStateContext';
 import { useContentMigration } from '../../Context/ContentMigrationContext';
-import StorageUsageMeter from './StorageUsageMeter';
+import StorageUsageMeter, { sumExcludedGb } from './StorageUsageMeter';
+import { AutoDeleteClipsToggle, AutoDeleteField } from './AutoDeleteSettings';
 
 const normalizePath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
 
@@ -46,6 +48,21 @@ export default function StorageSettingsSection({
   useEffect(() => {
     setLocalStorageLimit(String(settings.storageLimit));
   }, [settings.storageLimit]);
+
+  const [localContentFolder, setLocalContentFolder] = useState(settings.contentFolder);
+  const [localCacheFolder, setLocalCacheFolder] = useState(settings.cacheFolder);
+
+  useEffect(() => {
+    setLocalContentFolder(settings.contentFolder);
+  }, [settings.contentFolder]);
+
+  useEffect(() => {
+    setLocalCacheFolder(settings.cacheFolder);
+  }, [settings.cacheFolder]);
+
+  const blurOnEnter = (e: KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Enter') e.currentTarget.blur();
+  };
 
   useEffect(() => {
     sendMessageToBackend('RefreshStorageStats');
@@ -109,45 +126,80 @@ export default function StorageSettingsSection({
     sendMessageToBackend('SetCacheLocation');
   };
 
-  const handleStorageLimitBlur = () => {
-    const currentFolderSizeGb = appState.currentFolderSizeGb;
-    const numericLimit = Number(localStorageLimit) || 1; // Default to 1 if empty/invalid
-
-    // Update display if empty/invalid
-    if (!localStorageLimit || isNaN(Number(localStorageLimit))) {
-      setLocalStorageLimit('1');
+  // A limit below the current folder size makes the next cleanup delete older recordings
+  const confirmLimit = (
+    limitGb: number,
+    onConfirm: () => void,
+    onCancel?: () => void,
+    excludeClips = settings.excludeClipsFromStorageLimit,
+  ) => {
+    const currentFolderSizeGb =
+      appState.currentFolderSizeGb -
+      (excludeClips ? sumExcludedGb(appState.content, settings.contentFolder) : 0);
+    if (limitGb >= currentFolderSizeGb) {
+      onConfirm();
+      return;
     }
 
-    // Check if the new limit is below the current folder size
-    if (numericLimit < currentFolderSizeGb) {
-      openModal(
-        <ConfirmationModal
-          title="Storage Limit Warning"
-          description={`The storage limit you entered (${numericLimit} GB) is lower than your current folder size (${currentFolderSizeGb.toFixed(2)} GB).\n\nThis will cause older recordings to be automatically deleted to free up space.\n\nAre you sure you want to continue?`}
-          confirmText="Apply Limit"
-          cancelText="Cancel"
-          onConfirm={() => {
-            updateSettings({ storageLimit: numericLimit });
-            closeModal();
-          }}
-          onCancel={() => {
-            // Reset to the previous value
-            setLocalStorageLimit(String(settings.storageLimit));
-            closeModal();
-          }}
-        />,
-      );
+    openModal(
+      <ConfirmationModal
+        title="Storage Limit Warning"
+        description={`The storage limit (${limitGb} GB) is lower than your current folder size (${currentFolderSizeGb.toFixed(2)} GB).\n\nThis will cause older recordings to be automatically deleted to free up space.\n\nAre you sure you want to continue?`}
+        confirmText="Apply Limit"
+        cancelText="Cancel"
+        onConfirm={() => {
+          onConfirm();
+          closeModal();
+        }}
+        onCancel={() => {
+          onCancel?.();
+          closeModal();
+        }}
+      />,
+    );
+  };
+
+  const handleStorageLimitBlur = () => {
+    const numericLimit = clampInt(localStorageLimit, 1, 2147483647, 1);
+    setLocalStorageLimit(String(numericLimit));
+    if (numericLimit === settings.storageLimit) return;
+
+    confirmLimit(
+      numericLimit,
+      () => updateSettings({ storageLimit: numericLimit }),
+      // Reset to the previous value
+      () => setLocalStorageLimit(String(settings.storageLimit)),
+    );
+  };
+
+  const handleUnlimitedChange = (unlimited: boolean) => {
+    if (unlimited) {
+      updateSettings({ unlimitedStorage: true });
     } else {
-      updateSettings({ storageLimit: numericLimit });
+      confirmLimit(settings.storageLimit, () => updateSettings({ unlimitedStorage: false }));
+    }
+  };
+
+  const handleExcludeClipsChange = (exclude: boolean) => {
+    if (exclude || settings.unlimitedStorage) {
+      updateSettings({ excludeClipsFromStorageLimit: exclude });
+    } else {
+      confirmLimit(
+        settings.storageLimit,
+        () => updateSettings({ excludeClipsFromStorageLimit: false }),
+        undefined,
+        false,
+      );
     }
   };
 
   return (
-    <div className="p-4 bg-base-300 rounded-lg shadow-md border border-custom">
+    <div className="p-4 bg-base-300 rounded-lg shadow-md border border-base-400">
+      <h2 className="text-xl font-semibold mb-4">Storage Settings</h2>
       <div className="grid grid-cols-2 gap-4">
         {/* Recording Path */}
         <div className="form-control">
-          <label className="label pb-1">
+          <label className="label">
             <span className="label-text text-base-content">Recording Path</span>
           </label>
           <div className="flex space-x-2">
@@ -155,8 +207,14 @@ export default function StorageSettingsSection({
               <input
                 type="text"
                 name="contentFolder"
-                value={settings.contentFolder}
-                onChange={(e) => updateSettings({ contentFolder: e.target.value })}
+                value={localContentFolder}
+                onChange={(e) => setLocalContentFolder(e.target.value)}
+                onBlur={() => {
+                  if (localContentFolder !== settings.contentFolder) {
+                    updateSettings({ contentFolder: localContentFolder });
+                  }
+                }}
+                onKeyDown={blurOnEnter}
                 placeholder="Enter or select folder path"
                 className="input input-bordered flex-1 bg-base-200 join-item"
               />
@@ -172,7 +230,7 @@ export default function StorageSettingsSection({
 
         {/* Cache Folder Path */}
         <div className="form-control">
-          <label className="label pb-1">
+          <label className="label">
             <span className="label-text text-base-content">Cache Path</span>
           </label>
           <div className="flex space-x-2">
@@ -180,8 +238,14 @@ export default function StorageSettingsSection({
               <input
                 type="text"
                 name="cacheFolder"
-                value={settings.cacheFolder}
-                onChange={(e) => updateSettings({ cacheFolder: e.target.value })}
+                value={localCacheFolder}
+                onChange={(e) => setLocalCacheFolder(e.target.value)}
+                onBlur={() => {
+                  if (localCacheFolder !== settings.cacheFolder) {
+                    updateSettings({ cacheFolder: localCacheFolder });
+                  }
+                }}
+                onKeyDown={blurOnEnter}
                 placeholder="Enter or select folder for metadata"
                 className="input input-bordered flex-1 bg-base-200 join-item"
               />
@@ -197,21 +261,53 @@ export default function StorageSettingsSection({
 
         {/* Storage Limit */}
         <div className="form-control">
-          <label className="label block px-0 pb-1">
-            <span className="label-text text-base-content">Storage Limit (GB)</span>
+          <label className="label block px-0">
+            <span className="label-text text-base-content">Storage Limit</span>
           </label>
 
-          <input
-            type="number"
-            name="storageLimit"
-            value={localStorageLimit}
-            onChange={(e) => setLocalStorageLimit(e.target.value)}
-            onBlur={handleStorageLimitBlur}
-            placeholder="Set maximum storage in GB"
-            min="1"
-            className="input input-bordered bg-base-200 w-full block outline-none focus:border-base-400"
-          />
+          <div className="join w-full">
+            <div className="relative flex-1">
+              <input
+                type="number"
+                name="storageLimit"
+                value={settings.unlimitedStorage ? '' : localStorageLimit}
+                onChange={(e) => setLocalStorageLimit(e.target.value)}
+                onBlur={handleStorageLimitBlur}
+                disabled={settings.unlimitedStorage}
+                placeholder={settings.unlimitedStorage ? 'No limit' : 'Set maximum storage in GB'}
+                min="1"
+                className="input input-bordered join-item bg-base-200 w-full block pr-12 outline-none focus:border-base-400 disabled:bg-base-200 disabled:border-base-400 disabled:placeholder:opacity-100 disabled:placeholder:text-base-content/50"
+              />
+              {!settings.unlimitedStorage && (
+                <span className="absolute inset-y-0 right-3 flex items-center text-sm opacity-60 pointer-events-none">
+                  GB
+                </span>
+              )}
+            </div>
+            {/* Positioned like the input, so its left border paints over the input's edge */}
+            <label className="btn btn-secondary bg-base-200 hover:bg-base-300 border-base-400 hover:border-base-400 font-semibold join-item gap-2 relative">
+              <input
+                type="checkbox"
+                name="unlimitedStorage"
+                checked={settings.unlimitedStorage}
+                onChange={(e) => handleUnlimitedChange(e.target.checked)}
+                className="checkbox checkbox-primary checkbox-sm"
+              />
+              Unlimited
+            </label>
+          </div>
+          <div className="mt-1 px-1 text-xs opacity-70 leading-snug">
+            {settings.unlimitedStorage
+              ? 'Nothing is deleted to free up space. Recording stops when the drive is almost full.'
+              : 'Older sessions and replay buffers are deleted to stay under the limit.'}
+          </div>
         </div>
+
+        <AutoDeleteField
+          settings={settings}
+          content={appState.content}
+          updateSettings={updateSettings}
+        />
       </div>
 
       <div className="mt-4">
@@ -219,14 +315,71 @@ export default function StorageSettingsSection({
           content={appState.content}
           contentFolder={settings.contentFolder}
           storageLimitGb={settings.storageLimit}
+          unlimited={settings.unlimitedStorage}
+          excludeClips={settings.excludeClipsFromStorageLimit}
           usedGb={appState.currentFolderSizeGb}
           driveUsedGb={driveUsedGb}
           driveFreeGb={driveFreeGb}
         />
       </div>
 
+      <div className="mt-4 flex flex-col gap-3">
+        <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400">
+          <input
+            type="checkbox"
+            name="gameSubfolders"
+            checked={settings.gameSubfolders}
+            onChange={(e) => updateSettings({ gameSubfolders: e.target.checked })}
+            className="checkbox checkbox-primary checkbox-sm"
+          />
+          <div>
+            <div className="font-semibold">Save Recordings in Game Folders</div>
+            <div className="text-sm opacity-70 mt-0.5">
+              Puts each recording in a folder named after the game. Changing this moves your
+              existing recordings.
+            </div>
+          </div>
+        </label>
+        <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400">
+          <input
+            type="checkbox"
+            name="excludeClipsFromStorageLimit"
+            checked={settings.excludeClipsFromStorageLimit}
+            onChange={(e) => handleExcludeClipsChange(e.target.checked)}
+            className="checkbox checkbox-primary checkbox-sm"
+          />
+          <div>
+            <div className="font-semibold">Exclude Clips and Highlights From Storage Limit</div>
+            <div className="text-sm opacity-70 mt-0.5">
+              Clips and highlights are never deleted to free up space. When on, only sessions and
+              replay buffers count toward the limit.
+            </div>
+          </div>
+        </label>
+        <AutoDeleteClipsToggle
+          settings={settings}
+          content={appState.content}
+          updateSettings={updateSettings}
+        />
+        <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400">
+          <input
+            type="checkbox"
+            name="removeOriginalAfterCompression"
+            checked={settings.removeOriginalAfterCompression}
+            onChange={(e) => updateSettings({ removeOriginalAfterCompression: e.target.checked })}
+            className="checkbox checkbox-primary checkbox-sm"
+          />
+          <div>
+            <div className="font-semibold">Delete Original After Compression</div>
+            <div className="text-sm opacity-70 mt-0.5">
+              Removes the full-size video once its compressed copy is saved.
+            </div>
+          </div>
+        </label>
+      </div>
+
       {/* Migrate content stored outside the recording path */}
-      <AnimatePresence>
+      <AnimatePresence initial={false}>
         {outsideCount > 0 && (
           <motion.div
             initial={{ opacity: 0, height: 0 }}
@@ -247,13 +400,13 @@ export default function StorageSettingsSection({
             }}
             style={{ overflow: 'hidden' }}
           >
-            <div className="mt-4 flex flex-col gap-3 rounded-lg border border-base-400 bg-base-200 p-4 sm:flex-row sm:items-center sm:justify-between">
+            <div className="mt-4 flex flex-col gap-3 rounded-lg border border-base-400 bg-base-200 p-3 sm:flex-row sm:items-center sm:justify-between">
               <div className="min-w-0">
                 <p className="text-base-content font-medium">
                   {outsideCount} video{outsideCount === 1 ? '' : 's'} ({outsideSizeGb.toFixed(2)}{' '}
                   GB) stored outside your recording path
                 </p>
-                <p className="text-sm text-base-content text-opacity-60">
+                <p className="text-sm opacity-70">
                   Move them into your recording path to keep all your content in one place.
                 </p>
               </div>

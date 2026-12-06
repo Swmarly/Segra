@@ -1,4 +1,5 @@
 using Serilog;
+using System.Buffers;
 using System.Net;
 using System.Web;
 using Segra.Backend.Auth;
@@ -11,6 +12,7 @@ namespace Segra.Backend.Api
     internal class ContentServer
     {
         internal const string Prefix = "http://localhost:2222/";
+        private const int StreamBufferSize = 262144;
 
         private static readonly HttpListener _httpListener = new();
         private static CancellationTokenSource? _cancellationTokenSource;
@@ -129,7 +131,7 @@ namespace Segra.Backend.Api
             string timeParam = query["time"] ?? "";
             var response = context.Response;
 
-            response.AddHeader("Access-Control-Allow-Origin", "*");
+            AddCorsHeader(context);
 
             string? input = ValidateUserPath(rawInput);
             if (input == null || !File.Exists(input))
@@ -144,7 +146,11 @@ namespace Segra.Backend.Api
                 return;
             }
 
-            if (string.IsNullOrEmpty(timeParam))
+            if (query["live"] == "1")
+            {
+                await HandleLiveThumbnailRequest(input, response);
+            }
+            else if (string.IsNullOrEmpty(timeParam))
             {
                 response.ContentType = "image/jpeg";
                 response.AddHeader("Cache-Control", "public, max-age=86400");
@@ -186,7 +192,10 @@ namespace Segra.Backend.Api
                     return;
                 }
 
-                byte[] jpegBytes = await FFmpegService.GenerateThumbnail(input, timeSeconds);
+                // Card-sized frames ask for a width and get card quality; timeline frames stay small
+                byte[] jpegBytes = int.TryParse(query["width"], out int width)
+                    ? await FFmpegService.GenerateThumbnail(input, timeSeconds, Math.Clamp(width, 160, 1920), quality: 6)
+                    : await FFmpegService.GenerateThumbnail(input, timeSeconds);
 
                 if (jpegBytes != null && jpegBytes.Length > 0)
                 {
@@ -210,13 +219,29 @@ namespace Segra.Backend.Api
             }
         }
 
+        // 204 until the backend has captured a frame that is not black
+        private static async Task HandleLiveThumbnailRequest(string input, HttpListenerResponse response)
+        {
+            byte[]? jpegBytes = LiveThumbnailService.Get(input);
+            if (jpegBytes == null)
+            {
+                response.StatusCode = (int)HttpStatusCode.NoContent;
+                return;
+            }
+
+            response.ContentType = "image/jpeg";
+            response.AddHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+            response.ContentLength64 = jpegBytes.Length;
+            await response.OutputStream.WriteAsync(jpegBytes, 0, jpegBytes.Length);
+        }
+
         private static async Task HandleContentRequest(HttpListenerContext context)
         {
             var query = HttpUtility.ParseQueryString(context.Request?.Url?.Query ?? "");
             string rawInput = query["input"] ?? "";
             var response = context.Response;
 
-            response.AddHeader("Access-Control-Allow-Origin", "*");
+            AddCorsHeader(context);
 
             string? fileName = ValidateUserPath(rawInput);
             if (fileName == null || !File.Exists(fileName))
@@ -232,7 +257,12 @@ namespace Segra.Backend.Api
 
             if (fileName.EndsWith(".mp4", StringComparison.OrdinalIgnoreCase))
             {
-                await StreamVideoFile(fileName, context);
+                // The session being recorded is served through its rebuilt index
+                var live = LiveMp4.Find(fileName);
+                if (live != null && AppState.Instance.Recording?.CurrentFile.Path is string recordingPath && LiveMp4.SamePath(recordingPath, fileName))
+                    await StreamLiveVideo(live, context);
+                else
+                    await StreamVideoFile(fileName, context);
             }
             else if (fileName.EndsWith(".json", StringComparison.OrdinalIgnoreCase))
             {
@@ -257,8 +287,8 @@ namespace Segra.Backend.Api
             long start = 0;
             long end;
 
-            using (var fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 128 * 1024,
-                FileOptions.Asynchronous | FileOptions.RandomAccess))
+            using (var fs = new FileStream(fileName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1,
+                FileOptions.Asynchronous | FileOptions.SequentialScan))
             {
                 long fileLength = fs.Length;
                 end = fileLength - 1;
@@ -306,14 +336,14 @@ namespace Segra.Backend.Api
                     fs.Seek(start, SeekOrigin.Begin);
                 }
 
-                byte[] buffer = new byte[128 * 1024];
-                long bytesRemaining = contentLength;
-
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
                 try
                 {
+                    long bytesRemaining = contentLength;
+
                     while (bytesRemaining > 0)
                     {
-                        int bytesToRead = (int)Math.Min(buffer.Length, bytesRemaining);
+                        int bytesToRead = (int)Math.Min(StreamBufferSize, bytesRemaining);
                         int bytesRead = await fs.ReadAsync(buffer, 0, bytesToRead);
 
                         if (bytesRead == 0)
@@ -323,14 +353,62 @@ namespace Segra.Backend.Api
                         bytesRemaining -= bytesRead;
                     }
                 }
-                catch (HttpListenerException)
+                finally
                 {
-                    // The browser commonly abandons stale range requests after seeks or rapid play/pause.
+                    ArrayPool<byte>.Shared.Return(buffer);
                 }
-                catch (IOException)
+            }
+        }
+
+        private static async Task StreamLiveVideo(LiveMp4 live, HttpListenerContext context)
+        {
+            var response = context.Response;
+            string rangeHeader = context.Request.Headers["Range"] ?? "";
+            long length = live.Length;
+            long start = 0;
+            long end = length - 1;
+
+            if (rangeHeader.StartsWith("bytes="))
+            {
+                string[] rangeParts = rangeHeader.Substring(6).Split('-');
+                if (rangeParts.Length > 0 && !string.IsNullOrEmpty(rangeParts[0]))
+                    long.TryParse(rangeParts[0], out start);
+                if (rangeParts.Length > 1 && !string.IsNullOrEmpty(rangeParts[1]))
+                    long.TryParse(rangeParts[1], out end);
+            }
+
+            if (start > end || start < 0 || end >= length)
+            {
+                response.StatusCode = (int)HttpStatusCode.RequestedRangeNotSatisfiable;
+                response.AddHeader("Content-Range", $"bytes */{length}");
+                return;
+            }
+
+            response.StatusCode = string.IsNullOrEmpty(rangeHeader) ? (int)HttpStatusCode.OK : (int)HttpStatusCode.PartialContent;
+            response.ContentType = "video/mp4";
+            response.AddHeader("Accept-Ranges", "bytes");
+            response.AddHeader("Access-Control-Expose-Headers", "Content-Range, Accept-Ranges");
+            // Each open builds a new index with a new length, so nothing may be cached
+            response.AddHeader("Cache-Control", "no-store");
+            if (!string.IsNullOrEmpty(rangeHeader))
+                response.AddHeader("Content-Range", $"bytes {start}-{end}/{length}");
+            response.ContentLength64 = end - start + 1;
+
+            using var fs = new FileStream(live.SourcePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete, 1);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(StreamBufferSize);
+            try
+            {
+                for (long position = start; position <= end;)
                 {
-                    // Treat client disconnects as a normal streaming outcome.
+                    int read = live.Read(fs, position, buffer, (int)Math.Min(StreamBufferSize, end - position + 1));
+                    if (read == 0) break;
+                    await response.OutputStream.WriteAsync(buffer.AsMemory(0, read));
+                    position += read;
                 }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
             }
         }
 
@@ -349,9 +427,22 @@ namespace Segra.Backend.Api
             }
         }
 
+        internal static bool IsLocalOrigin(string? origin)
+        {
+            return Uri.TryCreate(origin, UriKind.Absolute, out var uri) &&
+                (uri.Host == "localhost" || uri.Host == "127.0.0.1");
+        }
+
+        private static void AddCorsHeader(HttpListenerContext context)
+        {
+            string? origin = context.Request.Headers["Origin"];
+            if (origin != null && IsLocalOrigin(origin))
+                context.Response.AddHeader("Access-Control-Allow-Origin", origin);
+        }
+
         private static string? ValidateUserPath(string userPath)
         {
-            if (string.IsNullOrWhiteSpace(userPath))
+            if (string.IsNullOrWhiteSpace(userPath) || !Path.IsPathFullyQualified(userPath))
                 return null;
 
             string? canonical = TryGetFullPath(userPath);
@@ -402,8 +493,10 @@ namespace Segra.Backend.Api
         private static bool IsTrackedContentFile(string canonical)
         {
             return AppState.Instance.Content.Any(c =>
-                !string.IsNullOrEmpty(c.FilePath) &&
-                string.Equals(TryGetFullPath(c.FilePath), canonical, StringComparison.OrdinalIgnoreCase));
+                (!string.IsNullOrEmpty(c.FilePath) &&
+                 string.Equals(TryGetFullPath(c.FilePath), canonical, StringComparison.OrdinalIgnoreCase)) ||
+                (!string.IsNullOrEmpty(c.Webcam?.FilePath) &&
+                 string.Equals(TryGetFullPath(c.Webcam.FilePath), canonical, StringComparison.OrdinalIgnoreCase)));
         }
 
         private static string? TryGetFullPath(string path)

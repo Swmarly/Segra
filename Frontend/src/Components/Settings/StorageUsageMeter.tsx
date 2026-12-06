@@ -22,6 +22,24 @@ const TYPE_ORDER: ContentType[] = ['Session', 'Buffer', 'Clip', 'Highlight'];
 
 const normalizePath = (path: string) => path.replace(/\\/g, '/').replace(/\/+$/, '');
 
+// Imported content can live outside the recording path and isn't counted against the limit
+export const sumExcludedGb = (content: Content[], contentFolder: string) => {
+  const root = normalizePath(contentFolder.trim()).toLowerCase();
+  if (!root) return 0;
+  return (
+    content
+      .filter(
+        (c) =>
+          (c.type === 'Clip' || c.type === 'Highlight') &&
+          normalizePath(c.filePath || '')
+            .toLowerCase()
+            .startsWith(root + '/'),
+      )
+      .reduce((sum, c) => sum + (c.fileSizeKb || 0), 0) /
+    (1024 * 1024)
+  );
+};
+
 const formatGb = (value: number) => {
   if (value >= 100) return value.toFixed(0);
   if (value >= 10) return value.toFixed(1);
@@ -45,6 +63,8 @@ interface StorageUsageMeterProps {
   content: Content[];
   contentFolder: string;
   storageLimitGb: number;
+  unlimited: boolean;
+  excludeClips: boolean;
   usedGb: number;
   driveUsedGb: State['recordingDriveUsedGb'];
   driveFreeGb: State['recordingDriveFreeGb'];
@@ -54,6 +74,8 @@ export default function StorageUsageMeter({
   content,
   contentFolder,
   storageLimitGb,
+  unlimited,
+  excludeClips,
   usedGb,
   driveUsedGb,
   driveFreeGb,
@@ -88,12 +110,27 @@ export default function StorageUsageMeter({
     );
   }, [content, contentFolder, usedGb]);
 
-  const isOverLimit = storageLimitGb > 0 && usedGb > storageLimitGb;
-  const usedPercent = storageLimitGb > 0 ? (usedGb / storageLimitGb) * 100 : 0;
-  const freeInLimitGb = Math.max(0, storageLimitGb - usedGb);
+  // Clips and highlights stay in the legend but only count toward the limit when not excluded
+  const isExcluded = (key: string) => excludeClips && (key === 'Clip' || key === 'Highlight');
+  const excludedGb = segments.filter((s) => isExcluded(s.key)).reduce((sum, s) => sum + s.gb, 0);
+  const countedGb = usedGb - excludedGb;
+  const barSegments = segments.filter((s) => !isExcluded(s.key));
+
+  const isOverLimit = !unlimited && storageLimitGb > 0 && countedGb > storageLimitGb;
+  const usedPercent = storageLimitGb > 0 ? (countedGb / storageLimitGb) * 100 : 0;
+
+  // Without a limit, recordings can grow into whatever is free on the drive
+  const freeGb = unlimited ? driveFreeGb : Math.max(0, storageLimitGb - countedGb);
 
   // Over the limit the bar is full, so segments are scaled against usage instead.
-  const scaleGb = isOverLimit ? usedGb : storageLimitGb;
+  const scaleGb = unlimited
+    ? usedGb + (driveFreeGb ?? 0)
+    : isOverLimit
+      ? countedGb
+      : storageLimitGb;
+
+  // Without a limit there is nothing to measure against until the drive's free space is known
+  const showBar = !unlimited || driveFreeGb !== null;
 
   const hasDriveSpace = driveUsedGb !== null && driveFreeGb !== null;
   const driveTotalGb = hasDriveSpace ? driveUsedGb + driveFreeGb : null;
@@ -104,32 +141,42 @@ export default function StorageUsageMeter({
         <span className="font-medium text-base-content">Storage Usage</span>
         <span className="flex items-center gap-2 text-sm tabular-nums text-base-content/60">
           <span>
-            {formatGb(usedGb)} GB of {formatGb(storageLimitGb)} GB limit
+            {unlimited
+              ? `${formatGb(usedGb)} GB used`
+              : `${formatGb(countedGb)} GB of ${formatGb(storageLimitGb)} GB limit`}
           </span>
           <span aria-hidden="true">·</span>
           <span className={`font-semibold ${isOverLimit ? 'text-error' : 'text-base-content/80'}`}>
             {isOverLimit && <AlertTriangle size={13} className="mr-1 inline-block align-[-2px]" />}
-            {Math.round(usedPercent)}%{isOverLimit ? ' over limit' : ''}
+            {unlimited
+              ? 'No limit'
+              : `${Math.round(usedPercent)}%${isOverLimit ? ' over limit' : ''}`}
           </span>
         </span>
       </div>
 
-      <div
-        className="mt-3 flex h-2.5 w-full gap-[2px] overflow-hidden rounded-full bg-base-400/35"
-        role="img"
-        aria-label={`${formatGb(usedGb)} GB used of a ${formatGb(storageLimitGb)} GB limit`}
-      >
-        {segments.map((s) => (
-          <div
-            key={s.key}
-            className="h-full"
-            style={{
-              width: `${scaleGb > 0 ? (s.gb / scaleGb) * 100 : 0}%`,
-              backgroundColor: s.color,
-            }}
-          />
-        ))}
-      </div>
+      {showBar && (
+        <div
+          className="mt-3 flex h-2.5 w-full gap-[2px] overflow-hidden rounded-full bg-base-400/35"
+          role="img"
+          aria-label={
+            unlimited
+              ? `${formatGb(usedGb)} GB used, no storage limit`
+              : `${formatGb(countedGb)} GB used of a ${formatGb(storageLimitGb)} GB limit`
+          }
+        >
+          {barSegments.map((s) => (
+            <div
+              key={s.key}
+              className="h-full"
+              style={{
+                width: `${scaleGb > 0 ? (s.gb / scaleGb) * 100 : 0}%`,
+                backgroundColor: s.color,
+              }}
+            />
+          ))}
+        </div>
+      )}
 
       <div className="mt-3 flex flex-wrap items-center justify-between gap-x-5 gap-y-2 text-sm">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
@@ -140,15 +187,19 @@ export default function StorageUsageMeter({
                 style={{ backgroundColor: s.color }}
               />
               <span className="text-base-content/80">{s.label}</span>
-              <span className="tabular-nums text-base-content/50">{formatGb(s.gb)} GB</span>
+              <span className="tabular-nums text-base-content/50">
+                {formatGb(s.gb)} GB{isExcluded(s.key) ? ' (not counted)' : ''}
+              </span>
             </span>
           ))}
         </div>
-        {!isOverLimit && (
+        {!isOverLimit && freeGb !== null && (
           <span className="flex items-center gap-2">
             <span className="size-2.5 shrink-0 rounded-[2px] border border-base-400 bg-base-400/35" />
-            <span className="text-base-content/80">Free in limit</span>
-            <span className="tabular-nums text-base-content/50">{formatGb(freeInLimitGb)} GB</span>
+            <span className="text-base-content/80">
+              {unlimited ? 'Free on drive' : 'Free in limit'}
+            </span>
+            <span className="tabular-nums text-base-content/50">{formatGb(freeGb)} GB</span>
           </span>
         )}
       </div>
@@ -159,7 +210,8 @@ export default function StorageUsageMeter({
             ? `${driveLabel(contentFolder)} ${formatGb(driveUsedGb)} GB used of ${formatGb(driveTotalGb)} GB`
             : 'Checking drive space...'}
         </span>
-        {hasDriveSpace && <span>{formatGb(driveFreeGb)} GB free</span>}
+        {/* The legend already shows the free space without a limit */}
+        {hasDriveSpace && !unlimited && <span>{formatGb(driveFreeGb)} GB free</span>}
       </div>
     </div>
   );

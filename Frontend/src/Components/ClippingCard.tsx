@@ -48,6 +48,7 @@ const ClippingCard: React.FC<ClippingCardProps> = ({ clipping }) => {
   };
 
   const isError = clipping.progress === -1;
+  const isSessionMerge = clipping.outputType === 'Session';
 
   return (
     <div className="w-full px-2">
@@ -73,7 +74,13 @@ const ClippingCard: React.FC<ClippingCardProps> = ({ clipping }) => {
           {isError ? (
             <div className="w-4 h-4 rounded-full bg-error"></div>
           ) : clipping.progress < 100 ? (
-            <CircularProgress progress={displayProgress} size={24} strokeWidth={2} duration={100} />
+            <CircularProgress
+              progress={displayProgress}
+              size={24}
+              strokeWidth={2}
+              duration={100}
+              trackClassName="text-base-400"
+            />
           ) : (
             <div className="w-4 h-4 rounded-full bg-success"></div>
           )}
@@ -93,7 +100,13 @@ const ClippingCard: React.FC<ClippingCardProps> = ({ clipping }) => {
             <div
               className={`text-sm font-medium truncate ${isError ? 'text-error' : 'text-gray-200'}`}
             >
-              {isError ? 'Clip Failed' : 'Creating Clip'}
+              {isSessionMerge
+                ? isError
+                  ? 'Merge Failed'
+                  : 'Merging'
+                : isError
+                  ? 'Clip Failed'
+                  : 'Creating Clip'}
             </div>
             <div className={`text-xs truncate ${isError ? 'text-error/70' : 'text-gray-400'}`}>
               {isError ? clipping.error || 'Unknown error' : `${Math.round(displayProgress)}%`}

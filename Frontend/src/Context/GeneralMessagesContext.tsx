@@ -1,4 +1,4 @@
-import { createContext, ReactNode, useEffect } from 'react';
+import { createContext, ReactNode, useEffect, useRef, useState } from 'react';
 import {
   isShowModalMessage,
   isStorageWarningMessage,
@@ -11,19 +11,66 @@ import { useModal } from './ModalContext';
 import GenericModal from '../Components/GenericModal';
 import ConfirmationModal from '../Components/ConfirmationModal';
 import RecoveryModal from '../Components/RecoveryModal';
+import DiscordPresencePromptModal from '../Components/DiscordPresencePromptModal';
+import WumpusOverlay from '../Components/Settings/WumpusOverlay';
+import { useSettings, useSettingsUpdater } from './SettingsContext';
+import { useAppState } from './AppStateContext';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 
 const GeneralMessagesContext = createContext<undefined>(undefined);
 
 export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
-  const { openModal, closeModal } = useModal();
+  const { openModal, closeModal, isModalOpen } = useModal();
+  // Backend modals that arrive while another modal is open are shown one at a time.
+  const pendingModals = useRef<ModalMessage[]>([]);
+  const modalOpenRef = useRef(false);
+  const settings = useSettings();
+  const updateSettings = useSettingsUpdater();
+  const { platform } = useAppState();
+  const presencePromptShown = useRef(false);
+  const [wumpusRun, setWumpusRun] = useState<number | null>(null);
+
+  useEffect(() => {
+    modalOpenRef.current = isModalOpen;
+    if (!isModalOpen && pendingModals.current.length > 0) {
+      openGenericModal(pendingModals.current.shift()!);
+    }
+  }, [isModalOpen]);
+
+  // Asked once per window after an update. Closed without an answer, it returns the next time the window opens.
+  // Shown 2 s after startup, after any modal that is open by then
+  useEffect(() => {
+    if (!settings.discordRichPresencePromptPending || presencePromptShown.current) return;
+
+    const timer = setTimeout(() => {
+      presencePromptShown.current = true;
+      modalOpenRef.current = true;
+
+      const answer = (enable: boolean) => {
+        updateSettings(
+          { discordRichPresence: enable, discordRichPresencePromptPending: false },
+          true,
+        );
+        sendMessageToBackend('AnswerDiscordPresencePrompt', { enable });
+        closeModal();
+        // WebKitGTK does not reliably keep the alpha channel of a WebM
+        if (enable && platform !== 'linux') setWumpusRun((run) => (run ?? 0) + 1);
+      };
+      openModal(<DiscordPresencePromptModal onAnswer={answer} />, { size: 'lg' });
+    }, 2000);
+    return () => clearTimeout(timer);
+  }, [settings.discordRichPresencePromptPending]);
 
   useEffect(() => {
     const handleWebSocketMessage = (event: CustomEvent<any>) => {
       const message = event.detail;
 
       if (isShowModalMessage(message)) {
-        openGenericModal(message.content);
+        if (modalOpenRef.current) {
+          pendingModals.current.push(message.content);
+        } else {
+          openGenericModal(message.content);
+        }
       }
 
       if (isStorageWarningMessage(message)) {
@@ -43,6 +90,8 @@ export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const openGenericModal = (modalData: ModalMessage) => {
+    // Set before the re-render so a second message in the same burst queues instead of replacing this one.
+    modalOpenRef.current = true;
     openModal(
       <GenericModal
         title={modalData.title}
@@ -55,6 +104,18 @@ export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
   };
 
   const openStorageWarningModal = (warningData: StorageWarningMessage) => {
+    let responded = false;
+    const respond = (confirmed: boolean) => {
+      if (responded) return;
+      responded = true;
+      sendMessageToBackend('StorageWarningConfirm', {
+        warningId: warningData.warningId,
+        confirmed,
+        action: warningData.action,
+        actionData: warningData.actionData,
+      });
+    };
+
     openModal(
       <ConfirmationModal
         title={warningData.title}
@@ -62,24 +123,15 @@ export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
         confirmText={warningData.confirmText}
         cancelText={warningData.cancelText}
         onConfirm={() => {
-          sendMessageToBackend('StorageWarningConfirm', {
-            warningId: warningData.warningId,
-            confirmed: true,
-            action: warningData.action,
-            actionData: warningData.actionData,
-          });
+          respond(true);
           closeModal();
         }}
         onCancel={() => {
-          sendMessageToBackend('StorageWarningConfirm', {
-            warningId: warningData.warningId,
-            confirmed: false,
-            action: warningData.action,
-            actionData: warningData.actionData,
-          });
+          respond(false);
           closeModal();
         }}
       />,
+      { onDismiss: () => respond(false) },
     );
   };
 
@@ -88,6 +140,9 @@ export function GeneralMessagesProvider({ children }: { children: ReactNode }) {
   };
 
   return (
-    <GeneralMessagesContext.Provider value={undefined}>{children}</GeneralMessagesContext.Provider>
+    <GeneralMessagesContext.Provider value={undefined}>
+      {children}
+      {wumpusRun !== null && <WumpusOverlay key={wumpusRun} onDone={() => setWumpusRun(null)} />}
+    </GeneralMessagesContext.Provider>
   );
 }

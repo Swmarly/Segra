@@ -1,4 +1,5 @@
 using Serilog;
+using System.Buffers;
 using System.Text.Json;
 using Segra.Backend.App;
 using Segra.Backend.Core;
@@ -20,7 +21,7 @@ namespace Segra.Backend.Media
         /// Writes the metadata file for a video and returns the new content id, or null when it could not be written.
         /// The id is the file name of the metadata, thumbnail and waveform files.
         /// </summary>
-        public static async Task<string?> CreateMetadataFile(string filePath, Content.ContentType type, string game, List<Bookmark>? bookmarks = null, string? title = null, DateTime? createdAt = null, int? igdbId = null, bool isImported = false, List<string>? audioTrackNames = null, List<string>? audioTrackTypes = null, bool compressed = false, string? gameExePath = null)
+        public static async Task<string?> CreateMetadataFile(string filePath, Content.ContentType type, string game, List<Bookmark>? bookmarks = null, string? title = null, DateTime? createdAt = null, int? igdbId = null, bool isImported = false, List<string>? audioTrackNames = null, List<string>? audioTrackTypes = null, bool compressed = false, string? gameExePath = null, WebcamLayer? webcam = null, List<GameMatch>? matches = null)
         {
             bookmarks ??= [];
             filePath = PathUtils.Normalize(filePath);
@@ -63,6 +64,7 @@ namespace Segra.Backend.Media
                     Title = title ?? string.Empty,
                     Game = game,
                     Bookmarks = bookmarks,
+                    Matches = matches is { Count: > 0 } ? matches.OrderBy(m => m.StartTime).ToList() : null,
                     FileName = contentFileName,
                     FilePath = filePath,
                     FileSize = displaySize,
@@ -74,13 +76,16 @@ namespace Segra.Backend.Media
                     IgdbId = igdbId,
                     GameExePath = gameExePath,
                     IsImported = isImported,
-                    Compressed = compressed
+                    Compressed = compressed,
+                    Webcam = webcam
                 };
 
                 string metadataJson = JsonSerializer.Serialize(metadataContent, _jsonOptions);
 
                 await File.WriteAllTextAsync(metadataFilePath, metadataJson);
                 Log.Information($"Metadata file created at: {metadataFilePath}");
+
+                await EmbeddedMetadataService.EmbedAsync(metadataContent);
                 return id;
             }
             catch (Exception ex)
@@ -204,8 +209,12 @@ namespace Segra.Backend.Media
             }
         }
 
+        // Serializes sidecar read-modify-write so concurrent writers don't drop each other's changes; update actions must not re-enter
+        private static readonly SemaphoreSlim _metadataWriteLock = new(1, 1);
+
         public static async Task<Content?> UpdateMetadataFile(string metadataFilePath, Action<Content> updateAction)
         {
+            await _metadataWriteLock.WaitAsync();
             try
             {
                 if (!File.Exists(metadataFilePath))
@@ -235,6 +244,10 @@ namespace Segra.Backend.Media
             {
                 Log.Error($"Error updating metadata file {metadataFilePath}: {ex.Message}");
                 return null;
+            }
+            finally
+            {
+                _metadataWriteLock.Release();
             }
         }
 
@@ -277,8 +290,12 @@ namespace Segra.Backend.Media
                     {
                         string? currentDir = Path.GetDirectoryName(content.FilePath);
                         string? typeFolder = currentDir != null ? Path.GetDirectoryName(currentDir) : null;
+                        string typeFolderName = FolderNames.GetVideoFolderName(content.Type);
 
-                        if (!string.IsNullOrEmpty(typeFolder))
+                        // Files saved without a game subfolder stay where they are
+                        if (!string.IsNullOrEmpty(typeFolder) &&
+                            string.Equals(Path.GetFileName(typeFolder), typeFolderName, StringComparison.OrdinalIgnoreCase) &&
+                            !string.Equals(Path.GetFileName(currentDir), typeFolderName, StringComparison.OrdinalIgnoreCase))
                         {
                             string newDir = PathUtils.Combine(typeFolder, newSanitized);
                             string candidatePath = PathUtils.Combine(newDir, Path.GetFileName(content.FilePath));
@@ -315,6 +332,7 @@ namespace Segra.Backend.Media
 
                     content.Game = canonicalName;
                     if (moved && newFilePath != null) content.FilePath = newFilePath;
+                    EmbeddedMetadataService.Schedule(content.Id);
 
                     changedCount++;
                 }
@@ -331,6 +349,111 @@ namespace Segra.Backend.Media
             }
 
             return changedCount;
+        }
+
+        private static readonly SemaphoreSlim _gameFolderMoveLock = new(1, 1);
+
+        /// <summary>
+        /// Moves videos in the recording folder into or out of game subfolders to match the setting.
+        /// </summary>
+        public static async Task ApplyGameSubfoldersAsync()
+        {
+            using var work = BackgroundWork.Begin();
+            await _gameFolderMoveLock.WaitAsync();
+            try
+            {
+                if (MigrationService.IsRunning)
+                    await MigrationService.WaitForMigrationsAsync();
+
+                bool useGameFolders = Settings.Instance.GameSubfolders;
+                string root = Settings.Instance.ContentFolder;
+                int moved = 0;
+                int failed = 0;
+
+                foreach (var content in AppState.Instance.Content.ToList())
+                {
+                    try
+                    {
+                        if (string.IsNullOrEmpty(content.FilePath) || !File.Exists(content.FilePath)) continue;
+
+                        string typeFolder = Path.GetFullPath(PathUtils.Combine(root, FolderNames.GetVideoFolderName(content.Type)));
+                        string currentDir = Path.GetFullPath(Path.GetDirectoryName(content.FilePath)!);
+                        bool isFlat = string.Equals(currentDir, typeFolder, StringComparison.OrdinalIgnoreCase);
+                        bool isInGameFolder = string.Equals(Path.GetDirectoryName(currentDir), typeFolder, StringComparison.OrdinalIgnoreCase);
+
+                        // Imported videos outside the recording folder are left alone
+                        if (useGameFolders ? !isFlat : !isInGameFolder) continue;
+
+                        string destDir = useGameFolders
+                            ? PathUtils.Combine(typeFolder, StorageService.SanitizeGameNameForFolder(content.Game ?? "Unknown"))
+                            : typeFolder;
+                        string destPath = PathUtils.Combine(destDir, Path.GetFileName(content.FilePath));
+
+                        if (File.Exists(destPath))
+                        {
+                            Log.Warning("Skipping move for {File}: destination already exists at {Dest}", content.FilePath, destPath);
+                            failed++;
+                            continue;
+                        }
+
+                        string sourcePath = content.FilePath;
+                        Directory.CreateDirectory(destDir);
+
+                        bool ok = await EmbeddedMetadataService.RunExclusiveAsync(async () =>
+                        {
+                            File.Move(sourcePath, destPath);
+
+                            string sidecar = FolderNames.GetMetadataFilePath(content.Type, content.Id);
+                            if (await UpdateMetadataFile(sidecar, c => c.FilePath = destPath) == null)
+                            {
+                                try
+                                {
+                                    File.Move(destPath, sourcePath);
+                                }
+                                catch (Exception ex)
+                                {
+                                    Log.Error("Could not move {Dest} back to {Source} after a metadata error: {Message}", destPath, sourcePath, ex.Message);
+                                }
+                                return false;
+                            }
+
+                            content.FilePath = destPath;
+                            return true;
+                        });
+
+                        if (!ok)
+                        {
+                            failed++;
+                            continue;
+                        }
+                        moved++;
+
+                        try
+                        {
+                            if (!useGameFolders && !Directory.EnumerateFileSystemEntries(currentDir).Any())
+                                Directory.Delete(currentDir);
+                        }
+                        catch (Exception ex)
+                        {
+                            Log.Warning("Could not delete empty game folder {Dir}: {Message}", currentDir, ex.Message);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failed++;
+                        Log.Warning("Could not move {File}: {Message}", content.FilePath, ex.Message);
+                    }
+                }
+
+                Log.Information("Moved {Moved} videos {Direction} game folders ({Failed} skipped)", moved, useGameFolders ? "into" : "out of", failed);
+                // Reload from the sidecars, a library reload during the run may have dropped moved videos
+                if (moved > 0)
+                    await SettingsService.LoadContentFromFolderIntoState();
+            }
+            finally
+            {
+                _gameFolderMoveLock.Release();
+            }
         }
 
         public static async Task CreateThumbnail(string filePath, Content.ContentType type, string? id)
@@ -397,11 +520,11 @@ namespace Segra.Backend.Media
                 string waveformJsonPath = FolderNames.GetWaveformFilePath(type, id);
 
                 // Decode audio to raw mono 16-bit PCM at a modest sample rate for efficiency.
-                // Probe the file for its audio track count so multi-track recordings can be
-                // mixed together rather than ffmpeg silently picking just one stream.
+                // A Full Mix track already contains every source, so only multi-track files
+                // without one need all their tracks decoded and mixed.
                 int sampleRate = 11025;
                 var audioTrackNames = await Mp4BoxReader.ReadAudioTrackNamesAsync(videoFilePath);
-                int audioStreamCount = audioTrackNames?.Count ?? 1;
+                int audioStreamCount = audioTrackNames == null || audioTrackNames[0] == "Full Mix" ? 1 : audioTrackNames.Count;
                 await FFmpegService.ExtractPcmAudio(videoFilePath, tempPcmPath, sampleRate, audioStreamCount);
 
                 if (!File.Exists(tempPcmPath))
@@ -411,8 +534,7 @@ namespace Segra.Backend.Media
                 }
 
                 // Read PCM and compute min/max pairs as 8-bit integers similar to audiowaveform output
-                byte[] pcmBytes = await File.ReadAllBytesAsync(tempPcmPath);
-                int totalSamples = pcmBytes.Length / 2; // 16-bit mono
+                long totalSamples = new FileInfo(tempPcmPath).Length / 2; // 16-bit mono
                 if (totalSamples == 0)
                 {
                     Log.Warning("No audio samples found when generating waveform peaks.");
@@ -438,18 +560,12 @@ namespace Segra.Backend.Media
 
                 var data = new List<int>(columns * 2);
 
-                for (int i = 0; i < totalSamples; i += samplesPerPixel)
+                short min16 = short.MaxValue;
+                short max16 = short.MinValue;
+                long blockCount = 0;
+
+                void FlushBlock()
                 {
-                    int end = Math.Min(totalSamples, i + samplesPerPixel);
-                    short min16 = short.MaxValue;
-                    short max16 = short.MinValue;
-                    for (int s = i; s < end; s++)
-                    {
-                        int byteIndex = s * 2;
-                        short sample = BitConverter.ToInt16(pcmBytes, byteIndex);
-                        if (sample < min16) min16 = sample;
-                        if (sample > max16) max16 = sample;
-                    }
                     // Scale 16-bit PCM to 8-bit range approximately -128..127
                     int min8 = (int)Math.Round(min16 / 256.0);
                     int max8 = (int)Math.Round(max16 / 256.0);
@@ -458,7 +574,57 @@ namespace Segra.Backend.Media
                     max8 = Math.Max(-128, Math.Min(127, max8));
                     data.Add(min8);
                     data.Add(max8);
+                    min16 = short.MaxValue;
+                    max16 = short.MinValue;
+                    blockCount = 0;
                 }
+
+                void Consume(short sample)
+                {
+                    if (sample < min16) min16 = sample;
+                    if (sample > max16) max16 = sample;
+                    if (++blockCount == samplesPerPixel) FlushBlock();
+                }
+
+                byte[] buffer = ArrayPool<byte>.Shared.Rent(1 << 16);
+                try
+                {
+                    using var pcmStream = new FileStream(tempPcmPath, FileMode.Open, FileAccess.Read, FileShare.Read, 81920, useAsync: true);
+                    long samplesRead = 0;
+                    bool hasCarry = false;
+                    byte carry = 0;
+                    int read;
+
+                    while (samplesRead < totalSamples && (read = await pcmStream.ReadAsync(buffer)) > 0)
+                    {
+                        int offset = 0;
+                        if (hasCarry)
+                        {
+                            Consume((short)(carry | (buffer[0] << 8)));
+                            samplesRead++;
+                            offset = 1;
+                            hasCarry = false;
+                        }
+
+                        int pairs = (read - offset) / 2;
+                        for (int p = 0; p < pairs && samplesRead < totalSamples; p++, samplesRead++)
+                        {
+                            Consume(BitConverter.ToInt16(buffer, offset + p * 2));
+                        }
+
+                        if ((read - offset) % 2 == 1)
+                        {
+                            carry = buffer[read - 1];
+                            hasCarry = true;
+                        }
+                    }
+                }
+                finally
+                {
+                    ArrayPool<byte>.Shared.Return(buffer);
+                }
+
+                if (blockCount > 0) FlushBlock();
 
                 var wrapper = new
                 {
@@ -474,6 +640,7 @@ namespace Segra.Backend.Media
                 await File.WriteAllTextAsync(waveformJsonPathTemp, json);
                 File.Move(waveformJsonPathTemp, waveformJsonPath, true);
                 Log.Information($"Waveform JSON successfully created at: {waveformJsonPath}");
+                await MessageService.SendFrontendMessage("WaveformCreated", new { id, type = type.ToString() });
 
                 try { File.Delete(tempPcmPath); } catch { /* ignore */ }
             }
@@ -496,7 +663,7 @@ namespace Segra.Backend.Media
             }
         }
 
-        public static async Task DeleteContent(string filePath, Content.ContentType type, string? id, bool sendToFrontend = true)
+        public static async Task DeleteContent(string filePath, Content.ContentType type, string? id, bool sendToFrontend = true, bool reloadState = true, bool keepWebcam = false)
         {
             try
             {
@@ -566,6 +733,16 @@ namespace Segra.Backend.Media
                 string metadataFilePath = FolderNames.GetMetadataFilePath(type, id);
                 if (File.Exists(metadataFilePath))
                 {
+                    try
+                    {
+                        if (!keepWebcam)
+                            DeleteWebcamFile(JsonSerializer.Deserialize<Content>(File.ReadAllText(metadataFilePath))?.Webcam?.FilePath);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"Failed to read the webcam layer of {metadataFilePath}: {ex.Message}");
+                    }
+
                     File.Delete(metadataFilePath);
                     Log.Information($"Metadata file deleted: {metadataFilePath}");
                 }
@@ -610,7 +787,29 @@ namespace Segra.Backend.Media
             }
             finally
             {
-                await SettingsService.LoadContentFromFolderIntoState(sendToFrontend);
+                if (reloadState)
+                {
+                    await SettingsService.LoadContentFromFolderIntoState(sendToFrontend);
+                }
+            }
+        }
+
+        public static void DeleteWebcamFile(string? path)
+        {
+            if (string.IsNullOrEmpty(path))
+                return;
+
+            try
+            {
+                if (File.Exists(path))
+                {
+                    File.Delete(path);
+                    Log.Information($"Webcam file deleted: {path}");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to delete webcam file {path}: {ex.Message}");
             }
         }
 
@@ -636,6 +835,78 @@ namespace Segra.Backend.Media
             {
                 Log.Error($"Error getting file size: {ex.Message}");
                 return ("Unknown", 0);
+            }
+        }
+
+        /// <summary>
+        /// Adds the bookmarks a content item doesn't have yet (matched by id) to its metadata and video file.
+        /// Never throws, since callers include fire-and-forget bookmark propagation from game integrations.
+        /// </summary>
+        public static async Task AddBookmarks(string contentId, List<Bookmark> bookmarks)
+        {
+            if (bookmarks.Count == 0)
+                return;
+
+            try
+            {
+                var contentItem = AppState.Instance.Content.FirstOrDefault(c => c.Id == contentId);
+                if (contentItem == null)
+                    return;
+
+                // Metadata written before bookmarks existed can deserialize with a null list
+                var existing = contentItem.Bookmarks ?? [];
+                var newBookmarks = bookmarks.Where(b => !existing.Any(e => e.Id == b.Id)).ToList();
+                if (newBookmarks.Count == 0)
+                    return;
+
+                List<Bookmark> added = [];
+                var content = await UpdateMetadataFile(FolderNames.GetMetadataFilePath(contentItem.Type, contentId), c =>
+                {
+                    c.Bookmarks ??= [];
+                    added = newBookmarks.Where(b => !c.Bookmarks.Any(e => e.Id == b.Id)).ToList();
+                    c.Bookmarks.AddRange(added);
+                });
+                if (content == null || added.Count == 0)
+                    return;
+
+                contentItem.Bookmarks ??= [];
+                foreach (var bookmark in added)
+                    contentItem.AddBookmark(bookmark);
+                EmbeddedMetadataService.Schedule(contentId);
+                Log.Information($"Added {added.Count} bookmarks to {contentItem.FilePath}");
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Error adding bookmarks to {contentId}: {ex.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Changes a content item's bookmarks in its metadata and video file. Never throws.
+        /// </summary>
+        public static async Task UpdateBookmarks(string contentId, Action<List<Bookmark>> update)
+        {
+            try
+            {
+                var contentItem = AppState.Instance.Content.FirstOrDefault(c => c.Id == contentId);
+                if (contentItem == null)
+                    return;
+
+                var content = await UpdateMetadataFile(FolderNames.GetMetadataFilePath(contentItem.Type, contentId), c =>
+                {
+                    c.Bookmarks ??= [];
+                    update(c.Bookmarks);
+                });
+                if (content == null)
+                    return;
+
+                contentItem.Bookmarks = [.. content.Bookmarks];
+                AppState.Instance.NotifyContentUpdated();
+                EmbeddedMetadataService.Schedule(contentId);
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Error updating bookmarks of {contentId}: {ex.Message}");
             }
         }
 
@@ -673,8 +944,6 @@ namespace Segra.Backend.Media
                         return;
                     }
 
-                    string metadataFilePath = FolderNames.GetMetadataFilePath(contentItem.Type, contentItem.Id);
-
                     var bookmark = new Bookmark
                     {
                         Id = bookmarkId,
@@ -682,21 +951,8 @@ namespace Segra.Backend.Media
                         Time = TimeSpan.Parse(timeString)
                     };
 
-                    var content = await UpdateMetadataFile(metadataFilePath, c =>
-                    {
-                        c.Bookmarks ??= [];
-                        c.AddBookmark(bookmark);
-                    });
-
-                    if (content == null)
-                    {
-                        return;
-                    }
-
-                    contentItem.AddBookmark(bookmark);
-
+                    await AddBookmarks(contentId, [bookmark]);
                     await MessageService.SendStateToFrontend("Added bookmark");
-                    Log.Information($"Added bookmark of type {bookmarkType} at {timeString} to {metadataFilePath}");
                 }
                 else
                 {
@@ -752,6 +1008,7 @@ namespace Segra.Backend.Media
                     {
                         contentItem.Bookmarks = contentItem.Bookmarks.Where(b => b.Id != bookmarkId).ToList();
                     }
+                    EmbeddedMetadataService.Schedule(contentItem.Id);
 
                     await MessageService.SendStateToFrontend("Deleted bookmark");
                     Log.Information($"Deleted bookmark with id {bookmarkId} from {metadataFilePath}");
@@ -838,13 +1095,17 @@ namespace Segra.Backend.Media
                         }
                     }
 
-                    currentContent.Title = newTitle;
-                    currentContent.FileName = newFileName;
-                    currentContent.FilePath = newFilePath;
-                    await File.WriteAllTextAsync(metadataFilePath, JsonSerializer.Serialize(currentContent, _jsonOptions));
+                    if (await UpdateMetadataFile(metadataFilePath, c =>
+                    {
+                        c.Title = newTitle;
+                        c.FileName = newFileName;
+                        c.FilePath = newFilePath;
+                    }) == null)
+                        return;
 
                     Log.Information($"Updated title for {id} to '{newTitle}'");
                     await SettingsService.LoadContentFromFolderIntoState(true);
+                    EmbeddedMetadataService.Schedule(id);
                     await MessageService.SendStateToFrontend("Renamed content");
                 }
                 else
@@ -855,6 +1116,49 @@ namespace Segra.Backend.Media
             catch (Exception ex)
             {
                 Log.Error($"Error handling RenameContent: {ex.Message}");
+            }
+        }
+
+        // Saves the editor's webcam visibility and position for one video
+        public static async Task HandleSetWebcamLayer(JsonElement message)
+        {
+            try
+            {
+                if (!message.TryGetProperty("Id", out JsonElement idElement) || idElement.GetString() is not string id)
+                {
+                    Log.Error("Id property not found in SetWebcamLayer message.");
+                    return;
+                }
+
+                Content? contentItem = AppState.Instance.Content.FirstOrDefault(c => c.Id == id);
+                if (contentItem?.Webcam == null)
+                {
+                    Log.Error($"No webcam layer found for {id}");
+                    return;
+                }
+
+                bool hidden = message.TryGetProperty("Hidden", out JsonElement hiddenElement) ? hiddenElement.GetBoolean() : contentItem.Webcam.Hidden;
+                double x = message.TryGetProperty("X", out JsonElement xElement) ? Math.Clamp(xElement.GetDouble(), 0, 100) : contentItem.Webcam.X;
+                double y = message.TryGetProperty("Y", out JsonElement yElement) ? Math.Clamp(yElement.GetDouble(), 0, 100) : contentItem.Webcam.Y;
+                double size = message.TryGetProperty("Size", out JsonElement sizeElement) ? Math.Clamp(sizeElement.GetDouble(), 5, 50) : contentItem.Webcam.Size;
+
+                var content = await UpdateMetadataFile(FolderNames.GetMetadataFilePath(contentItem.Type, id), c =>
+                {
+                    if (c.Webcam == null) return;
+                    c.Webcam.Hidden = hidden;
+                    c.Webcam.X = x;
+                    c.Webcam.Y = y;
+                    c.Webcam.Size = size;
+                });
+                if (content?.Webcam == null)
+                    return;
+
+                contentItem.Webcam = content.Webcam;
+                AppState.Instance.NotifyContentUpdated();
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Error handling SetWebcamLayer: {ex.Message}");
             }
         }
 

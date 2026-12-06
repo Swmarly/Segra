@@ -1,11 +1,22 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
-import { PreRecording, Recording, GameResponse, GameSetting } from '../Models/types';
-import { Gamepad2, Monitor, Ellipsis, Ban } from 'lucide-react';
+import {
+  PreRecording,
+  Recording,
+  GameResponse,
+  GameSetting,
+  Display,
+  Content,
+} from '../Models/types';
+import { useSelectedVideo } from '../Context/SelectedVideoContext';
+import { Ellipsis, Ban } from 'lucide-react';
+import { Gamepad2, Monitor, AppWindow } from 'lucide';
+import { MorphIcon } from 'morphicons/react';
 import { useSettings, useSettingsUpdater } from '../Context/SettingsContext';
 import { useAppState } from '../Context/AppStateContext';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 import Button from './Button';
+import DropdownSelect from './DropdownSelect';
 
 const pad = (n: number) => String(n).padStart(2, '0');
 
@@ -18,7 +29,7 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
   const timerRef = useRef<HTMLSpanElement>(null);
   const previewImgRef = useRef<HTMLImageElement>(null);
   const settings = useSettings();
-  const showGameBackground = settings.showGameBackground;
+  const showGameBackground = settings.showGameBackground && !settings.airplaneMode;
   const updateSettings = useSettingsUpdater();
   const state = useAppState();
   const [coverUrl, setCoverUrl] = useState<string | null>(null);
@@ -26,10 +37,59 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
   const [showShockwave, setShowShockwave] = useState(false);
   const [previewEnabled, setPreviewEnabled] = useState(false);
   const [hasPreviewFrame, setHasPreviewFrame] = useState(false);
+  const { setSelectedVideo } = useSelectedVideo();
 
   const gameName = preRecording ? preRecording.game : recording?.game;
   const gameListEntry = state.gameList.find((g) => g.name === gameName);
   const canBlockGame = !!gameListEntry && gameListEntry.executables.length > 0;
+
+  // Monitor dropdown next to the Display capture indicator: manual recordings only, when several
+  // monitors share the display's aspect ratio (game recordings follow the game's monitor).
+  const isManualRecording = gameName === 'Manual Recording';
+  const captureMode = recording?.isUsingGameHook
+    ? 'game'
+    : recording?.isUsingWindowCapture
+      ? 'window'
+      : 'display';
+  const isDisplayCapture = !!recording && captureMode === 'display';
+  const captureTooltip =
+    captureMode === 'game'
+      ? 'Game capture (using game hook)'
+      : captureMode === 'window'
+        ? 'Window capture (game hook unavailable)'
+        : 'Display capture (not using game hook)';
+  const captureTooltipColor = captureMode === 'game' ? 'tooltip-success' : 'tooltip-warning';
+  const CaptureIcon =
+    captureMode === 'game' ? Gamepad2 : captureMode === 'window' ? AppWindow : Monitor;
+  const displayAspectRatio = (d: Display) => (d.height > 0 ? d.width / d.height : 0);
+  // Resolve against the live display list: a cached selectedDisplay from an older version may
+  // lack the width/height fields needed for the aspect-ratio comparison.
+  const currentDisplay =
+    (settings.selectedDisplay &&
+      state.displays.find((d) => d.deviceId === settings.selectedDisplay!.deviceId)) ||
+    state.displays.find((d) => d.isPrimary) ||
+    state.displays[0] ||
+    null;
+  const sameRatioDisplays = useMemo(() => {
+    if (!currentDisplay || displayAspectRatio(currentDisplay) <= 0) return [];
+    return state.displays.filter(
+      (d) => Math.abs(displayAspectRatio(d) - displayAspectRatio(currentDisplay)) < 0.02,
+    );
+  }, [state.displays, currentDisplay]);
+  const showMonitorDropdown = isDisplayCapture && isManualRecording && sameRatioDisplays.length > 1;
+
+  const monitorItems = sameRatioDisplays.map((d) => {
+    const displayIndex = state.displays.findIndex((other) => other.deviceId === d.deviceId);
+    const hasDuplicateName = state.displays.some(
+      (other, j) => j !== displayIndex && other.deviceName === d.deviceName,
+    );
+    return {
+      value: d.deviceId,
+      label: hasDuplicateName
+        ? `${d.deviceName} (${displayIndex + 1})${d.isPrimary ? ' (Primary)' : ''}`
+        : `${d.deviceName}${d.isPrimary ? ' (Primary)' : ''}`,
+    };
+  });
 
   const handleAddToBlocklist = useCallback(() => {
     if (!gameListEntry) return;
@@ -39,7 +99,7 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
           ...settings.games,
           {
             name: gameListEntry.name,
-            paths: gameListEntry.executables,
+            paths: [],
             igdbId: gameListEntry.igdbId ?? null,
             icon: gameListEntry.icon,
             customIcon: null,
@@ -47,6 +107,9 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
             qualityOverride: null,
             recordingModeOverride: null,
             discardSessionsWithoutBookmarksOverride: null,
+            enableHdrOverride: null,
+            volumeOverride: null,
+            highlightPaddingOverride: null,
           } as GameSetting,
         ];
     updateSettings({ games });
@@ -57,7 +120,9 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
   useEffect(() => {
     const handleMessage = (event: CustomEvent) => {
       const method = event.detail?.method;
-      if (method === 'BookmarkCreated' || method === 'ReplayBufferSaveStarted') {
+      if (method === 'RecordingSnapshotReady') {
+        setSelectedVideo(event.detail.content as Content);
+      } else if (method === 'BookmarkCreated' || method === 'ReplayBufferSaveStarted') {
         setShowShockwave(true);
         setTimeout(() => setShowShockwave(false), 600);
       } else if (method === 'RecordingPreviewState') {
@@ -85,7 +150,7 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
     return () => {
       window.removeEventListener('websocket-message', handleMessage as EventListener);
     };
-  }, []);
+  }, [setSelectedVideo]);
 
   // Reset preview-enabled when recording stops; let the exit animation play with the last frame still visible.
   useEffect(() => {
@@ -129,6 +194,7 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
     // Skip API call entirely if game background is disabled
     if (!showGameBackground) {
       setCoverUrl(null);
+      lastFetchedGameRef.current = null;
       return;
     }
 
@@ -205,7 +271,7 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
         )}
 
         {/* Recording Indicator */}
-        <div className="flex items-center justify-between mb-1 relative z-10">
+        <div className="flex items-center justify-between mb-1 relative z-20">
           <div className="flex items-center">
             <span
               className={`w-3 h-3 shrink-0 mb-0.5 rounded-full mr-1.5 ${preRecording ? 'bg-orange-500' : 'bg-red-500'}`}
@@ -215,20 +281,45 @@ const RecordingCard: React.FC<RecordingCardProps> = ({ recording, preRecording }
             </span>
             {!preRecording && (
               <div
-                className={`tooltip tooltip-right ${recording?.isUsingGameHook ? 'tooltip-success' : 'tooltip-warning'} flex items-center ml-1.5 [&::before]:delay-200 [&::after]:delay-200`}
-                data-tip={`${recording?.isUsingGameHook ? 'Game capture (using game hook)' : 'Display capture (not using game hook)'}`}
+                className={`tooltip tooltip-right ${captureTooltipColor} flex items-center ml-1.5 [&::before]:delay-200 [&::after]:delay-200`}
+                data-tip={captureTooltip}
               >
-                <div className={`swap swap-flip cursor-default overflow-hidden justify-center`}>
-                  <input type="checkbox" checked={recording?.isUsingGameHook} />
-                  <div className={`swap-on`}>
-                    <Gamepad2 className="h-5 w-5 text-gray-300" />
-                  </div>
-                  <div className={`swap-off`}>
-                    <Monitor className="h-5 w-5 text-gray-300 scale-90" />
-                  </div>
+                <div className="flex h-5 w-5 cursor-default items-center justify-center">
+                  <MorphIcon
+                    icon={CaptureIcon}
+                    size={20}
+                    spring="snappy"
+                    className={`text-gray-300 transition-transform ${captureMode === 'game' ? '' : 'scale-90'}`}
+                  />
                 </div>
               </div>
             )}
+            <AnimatePresence initial={false}>
+              {showMonitorDropdown && (
+                <motion.div
+                  className="ml-1 flex w-5"
+                  initial={{ opacity: 0, scale: 0.8 }}
+                  animate={{ opacity: 1, scale: 1 }}
+                  exit={{ opacity: 0, scale: 0.8 }}
+                  transition={{ duration: 0.2, ease: 'easeOut' }}
+                >
+                  <DropdownSelect
+                    items={monitorItems}
+                    value={currentDisplay?.deviceId}
+                    onChange={(val) => {
+                      const display = state.displays.find((d) => d.deviceId === val);
+                      if (display) updateSettings({ selectedDisplay: display });
+                    }}
+                    align="start"
+                    buttonClassName="btn btn-ghost btn-xs flex border-none h-5 min-h-5 px-0 shadow-none"
+                    menuClassName="dropdown-content menu menu-md bg-base-300 border border-base-400 rounded-box z-[20000] w-56 p-2 shadow flex-nowrap"
+                    // Chevron-only trigger: the swap icon already shows the capture indicator.
+                    buttonContent={null}
+                    forceDirection={sameRatioDisplays.length === 2 ? 'down' : 'up'}
+                  />
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
           {canBlockGame && (
             <div className="flex items-center opacity-0 group-hover:opacity-100 transition-opacity delay-200">

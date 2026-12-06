@@ -10,12 +10,16 @@ command: segra
 finish-args:
   # Windowing + input (Photino / WebKitGTK)
   - --socket=wayland
-  - --socket=fallback-x11
+  # x11, not fallback-x11: on Wayland, hotkeys are read from XWayland, which receives the keys of Wine/Proton games
+  - --socket=x11
   - --share=ipc
   # Audio in/out
   - --socket=pulseaudio
   # Screen + camera capture go through PipeWire and the ScreenCast/Camera portals (same path OBS uses)
   - --filesystem=xdg-run/pipewire-0
+  # Discord Rich Presence IPC socket (native and Flatpak Discord)
+  - --filesystem=xdg-run/discord-ipc-0
+  - --filesystem=xdg-run/app/com.discordapp.Discord:create
   - --talk-name=org.freedesktop.portal.Desktop
   # --device=all (not just dri) exposes /dev/nvidia* for NVENC/CUDA, plus any capture cards.
   - --device=all

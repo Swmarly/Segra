@@ -90,7 +90,7 @@ if exist "%PUBLISH_DIR%" (
   echo Close any running copy of Segra from that folder and try again.
   goto :fail
 )
-call dotnet publish "%ROOT%Segra.csproj" -c Release --self-contained -r win-x64 -o "%PUBLISH_DIR%" --no-restore %VERSION_ARG%
+call dotnet publish "%ROOT%Segra.csproj" -c Release -f net10.0-windows10.0.19041.0 --self-contained -r win-x64 -o "%PUBLISH_DIR%" --no-restore %VERSION_ARG%
 if errorlevel 1 goto :fail
 
 echo.

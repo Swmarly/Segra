@@ -1,14 +1,15 @@
+import type { HoverIntentHandlers } from '../Hooks/useHoverIntent';
+
 export type ContentType = 'Session' | 'Buffer' | 'Clip' | 'Highlight';
 
 export type RecordingMode = 'Session' | 'Buffer' | 'Hybrid';
-
-export type DisplayCaptureMethod = 'Auto' | 'DXGI' | 'WGC';
 
 export type AudioOutputMode = 'All' | 'GameOnly' | 'GameAndDiscord';
 export type AudioTrackType = 'mix' | 'input' | 'output';
 
 export type StartupWindowMode = 'Normal' | 'Minimized';
 export type CloseButtonAction = 'Minimize' | 'Exit';
+export type GpuPriority = 'High' | 'Realtime';
 
 export interface Content {
   id: string;
@@ -16,19 +17,48 @@ export interface Content {
   title: string;
   game: string;
   bookmarks: Bookmark[];
+  matches?: Match[];
   fileName: string;
   filePath: string;
   fileSize: string;
   fileSizeKb: number;
   duration: string;
   createdAt: string;
-  uploadId?: string;
+  uploadUrl?: string;
   igdbId?: number;
   gameExePath?: string;
   isImported: boolean;
   compressed: boolean;
   audioTrackNames?: string[];
   audioTrackTypes?: AudioTrackType[];
+  webcam?: WebcamLayer;
+}
+
+export type MatchResult = 'Win' | 'Loss' | 'Draw';
+
+// A match inside a video; times are "HH:MM:SS.fffffff" from the start of the video
+export interface Match {
+  startTime: string;
+  endTime: string;
+  result?: MatchResult;
+  score?: number;
+  opponentScore?: number;
+  map?: string;
+  mode?: string;
+  character?: string;
+  kills?: number;
+  deaths?: number;
+  assists?: number;
+}
+
+// A webcam recorded next to the video, drawn on top of it in the editor and in clips
+export interface WebcamLayer {
+  filePath: string;
+  offset: number; // Seconds into the video where the webcam video starts
+  x: number; // Top-left in percent of the video
+  y: number;
+  size: number; // Percent of the video width, 16:9 box
+  hidden: boolean;
 }
 
 export interface OBSVersion {
@@ -37,25 +67,42 @@ export interface OBSVersion {
   url: string;
 }
 
+export interface HotkeyBrokerStatus {
+  installed: boolean;
+  upToDate: boolean;
+  connected: boolean;
+  // An install or update is needed and the automatic attempt was declined or failed.
+  actionRequired: boolean;
+}
+
 export interface State {
   gpuVendor: GpuVendor;
+  integratedGpuVendors: GpuVendor[];
   preRecording?: PreRecording;
   recording?: Recording;
+  alwaysOnBufferActive: boolean;
+  isFinishingRecording: boolean;
   hasLoadedObs: boolean;
   content: Content[];
   inputDevices: AudioDevice[];
   outputDevices: AudioDevice[];
-  processAudioSources: AudioDevice[];
   displays: Display[];
+  webcams: Webcam[];
   codecs: Codec[];
   availableOBSVersions: OBSVersion[];
   isCheckingForUpdates: boolean;
   gameList: GameListEntry[];
   maxDisplayHeight: number;
+  maxAudioTracks: number;
   currentFolderSizeGb: number;
   recordingDriveUsedGb: number | null;
   recordingDriveFreeGb: number | null;
   cacheFolder: string;
+  platform: 'windows' | 'linux';
+  usesScreenSharePicker: boolean;
+  hotkeysNeedInputGroup: boolean;
+  // Windows only; the backend leaves it unset elsewhere.
+  hotkeyBroker?: HotkeyBrokerStatus | null;
 }
 
 export enum GpuVendor {
@@ -80,16 +127,16 @@ export enum BookmarkSubtype {
   Headshot = 'Headshot',
 }
 
-export enum KeybindAction {
+export enum HotkeyAction {
   CreateBookmark = 'CreateBookmark',
   SaveReplayBuffer = 'SaveReplayBuffer',
   ToggleRecording = 'ToggleRecording',
   TogglePreview = 'TogglePreview',
 }
 
-export interface Keybind {
+export interface Hotkey {
   keys: number[];
-  action: KeybindAction;
+  action: HotkeyAction;
   enabled: boolean;
 }
 
@@ -104,8 +151,11 @@ export interface Recording {
   startTime: Date;
   endTime: Date;
   game: string;
+  filePath?: string;
   isUsingGameHook: boolean;
+  isUsingWindowCapture: boolean;
   coverImageId?: string;
+  startSettings?: Partial<Settings>; // Recording-related settings as they were at start
 }
 
 export interface PreRecording {
@@ -124,6 +174,14 @@ export interface DeviceSetting {
   id: string;
   name: string;
   volume: number; // Volume from 0.0 to 1.0
+  // Input devices only
+  noiseSuppression?: boolean;
+  forceMono?: boolean;
+}
+
+export interface Webcam {
+  name: string;
+  deviceId: string;
 }
 
 export interface Display {
@@ -131,6 +189,8 @@ export interface Display {
   deviceName: string;
   isPrimary: boolean;
   isHdr: boolean; // Display is currently in HDR mode (Windows "Use HDR" enabled)
+  width: number; // Current resolution width
+  height: number; // Current resolution height
 }
 
 export interface Codec {
@@ -149,6 +209,7 @@ export interface GameListEntry {
   executables: string[];
   icon?: string; // CDN icon id (https://segra.tv/api/games/icon/{icon})
   igdbId?: number;
+  coverImageId?: string; // CDN cover id (https://segra.tv/api/games/cover/{coverImageId})
 }
 
 // Per-game recording quality override. When preset is a named preset (low/standard/high) the
@@ -182,12 +243,18 @@ export interface GameSetting {
   igdbId: number | null; // catalog link; keeps name/icon in sync on startup
   icon?: string; // CDN icon id resolved from the catalog (known games)
   customIcon: string | null; // base64 PNG extracted from the exe (custom games)
-  record: boolean;
+  record: boolean | null; // null follows autoRecordGames
   qualityOverride: GameQualityOverride | null;
   recordingModeOverride: GameRecordingModeOverride | null;
   discardSessionsWithoutBookmarksOverride: boolean | null;
   enableHdrOverride: boolean | null;
   volumeOverride: number | null; // Multiplier on top of the configured device volume (0-2)
+  highlightPaddingOverride: GameHighlightPaddingOverride | null;
+}
+
+export interface GameHighlightPaddingOverride {
+  before: number; // Seconds before a highlight moment
+  after: number; // Seconds after a highlight moment
 }
 
 export interface GameIntegrationSettings {
@@ -206,6 +273,15 @@ export interface GameIntegrations {
   runescapeDragonwilds: GameIntegrationSettings;
   warThunder: GameIntegrationSettings;
   gta: GameIntegrationSettings;
+  rainbowSixSiege: GameIntegrationSettings;
+  wardogs: GameIntegrationSettings;
+  deadlock: GameIntegrationSettings;
+  battlefield6: GameIntegrationSettings;
+  valorant: GameIntegrationSettings;
+  overwatch: GameIntegrationSettings;
+  fortnite: GameIntegrationSettings;
+  theFinals: GameIntegrationSettings;
+  modernWarfare4: GameIntegrationSettings;
 }
 
 export type ClipEncoder = 'gpu' | 'cpu';
@@ -222,18 +298,7 @@ export type CpuClipPreset =
   | 'slow'
   | 'slower'
   | 'veryslow';
-export type NvidiaClipPreset =
-  | 'slow'
-  | 'medium'
-  | 'fast'
-  | 'hp'
-  | 'hq'
-  | 'bd'
-  | 'll'
-  | 'llhq'
-  | 'llhp'
-  | 'lossless'
-  | 'losslesshp';
+export type NvidiaClipPreset = 'slow' | 'medium' | 'fast';
 export type Av1NvencPreset = 'p1' | 'p2' | 'p3' | 'p4' | 'p5' | 'p6' | 'p7';
 export type AmdClipPreset = 'quality' | 'transcoding' | 'lowlatency' | 'ultralowlatency';
 export type IntelClipPreset = 'fast' | 'medium' | 'slow';
@@ -272,11 +337,26 @@ export const menuItemHasContent = (id: MenuItemId, content: Content[]): boolean 
   return content.some((c) => types.includes(c.type));
 };
 
+export interface AppAudioCapture {
+  volume?: number;
+  exe: string;
+  name: string;
+  path?: string;
+}
+
+export interface RunningApp {
+  exe: string;
+  name: string;
+  path: string;
+  icon: string | null; // PNG data URL
+}
+
 export interface Settings {
   resolution: '720p' | '1080p' | '1440p' | '4K';
   frameRate: number;
   stretch4By3: boolean;
   enableHdr: boolean; // When false, recordings are always SDR even on an HDR display
+  gpuPriority: GpuPriority;
   rateControl: string;
   crfValue: number;
   cqLevel: number;
@@ -286,16 +366,20 @@ export interface Settings {
   encoder: 'gpu' | 'cpu';
   codec: Codec | null;
   storageLimit: number;
+  unlimitedStorage: boolean; // Never deletes old recordings to stay under storageLimit
+  excludeClipsFromStorageLimit: boolean;
+  autoDeleteOldContent: boolean;
+  autoDeleteAfterDays: number;
+  autoDeleteClipsAndHighlights: boolean;
+  gameSubfolders: boolean;
   contentFolder: string;
   cacheFolder: string;
   inputDevices: DeviceSetting[];
   outputDevices: DeviceSetting[];
-  processAudioSources: DeviceSetting[];
-  forceMonoInputSources: boolean;
-  inputNoiseSuppression: boolean;
   selectedDisplay: Display | null;
-  displayCaptureMethod: DisplayCaptureMethod;
   selectedOBSVersion: string | null; // null means automatic (latest non-beta)
+  hotkeyBrokerDeclinedVersion: string | null; // backend-owned, mirrored only
+  pipeWireRestoreToken: string | null; // backend-owned, mirrored only
   enableAi: boolean;
   autoGenerateHighlights: boolean;
   highlightKeepSeparateAudioTracks: boolean;
@@ -304,10 +388,13 @@ export interface Settings {
   startupWindowMode: StartupWindowMode; // Window state when launched from startup
   closeButtonAction: CloseButtonAction;
   receiveBetaUpdates: boolean;
+  showReleaseNotes: boolean;
   airplaneMode: boolean; // Hides cloud account/login/upload features and signs the user out
   recordingMode: RecordingMode;
   replayBufferDuration: number; // in seconds
   replayBufferMaxSize: number; // in MB
+  alwaysOnReplayBuffer: boolean; // Keep a display replay buffer running while nothing records
+  clearReplayBufferAfterSave: boolean; // Restart the buffer after a save so saves never overlap
   highlightPaddingBefore: number; // Seconds before a highlight moment
   highlightPaddingAfter: number; // Seconds after a highlight moment
   clipClearSegmentsAfterCreatingClip: boolean;
@@ -321,7 +408,7 @@ export interface Settings {
   clipPreset: ClipPreset;
   clipKeepSeparateAudioTracks: boolean;
   copyCompressSizesMb: number[]; // Hidden setting (no UI), sizes for "Copy as X MB"
-  keybindings: Keybind[];
+  keybindings: Hotkey[];
   games: GameSetting[];
   autoRecordGames: boolean; // When false, don't auto-start recording when a game launches
   gameIntegrations: GameIntegrations;
@@ -329,36 +416,56 @@ export interface Settings {
   showNewBadgeOnVideos: boolean;
   showGameBackground: boolean; // Show game background while recording
   showAudioWaveformInTimeline: boolean; // Show audio waveform in video timeline
+  showBookmarksInFullscreen: boolean;
+  showVideoNavigation: boolean;
+  showClipToolsOnClips: boolean;
+  showLiveSessionCard: boolean;
+  discordRichPresence: boolean;
+  discordRichPresencePromptPending: boolean; // backend-owned, mirrored only
   enableSeparateAudioTracks: boolean; // Advanced: per-source audio tracks
   audioOutputMode: AudioOutputMode;
+  applicationAudioCaptures: AppAudioCapture[]; // Apps captured as separate app audio
+  webcamEnabled: boolean;
+  webcamDeviceId: string | null;
+  webcamX: number; // Top-left of the overlay in percent of the canvas
+  webcamY: number;
+  webcamSize: number; // Percent of the canvas width
   videoQualityPreset: VideoQualityPreset;
   clipQualityPreset: ClipQualityPreset;
   confirmBeforeDeleting: boolean;
   removeOriginalAfterCompression: boolean;
   discardSessionsWithoutBookmarks: boolean;
   disableWindowsGameMode: boolean;
+  splitSessionsIntoMatches: boolean;
   menuItems: MenuItemPreference[];
   defaultMenuItem: MenuItemId;
 }
 
 export const initialState: State = {
   gpuVendor: GpuVendor.Unknown,
+  integratedGpuVendors: [],
   recording: undefined,
+  alwaysOnBufferActive: false,
+  isFinishingRecording: false,
   hasLoadedObs: false,
   content: [],
   inputDevices: [],
   outputDevices: [],
-  processAudioSources: [],
   displays: [],
+  webcams: [],
   codecs: [],
   availableOBSVersions: [],
   isCheckingForUpdates: false,
   gameList: [],
   maxDisplayHeight: 1080,
+  maxAudioTracks: 6,
   currentFolderSizeGb: 0,
   recordingDriveUsedGb: null,
   recordingDriveFreeGb: null,
   cacheFolder: '',
+  platform: 'windows',
+  usesScreenSharePicker: false,
+  hotkeysNeedInputGroup: false,
 };
 
 export const initialSettings: Settings = {
@@ -366,6 +473,7 @@ export const initialSettings: Settings = {
   frameRate: 30,
   stretch4By3: true,
   enableHdr: true,
+  gpuPriority: 'Realtime',
   rateControl: 'VBR',
   crfValue: 23,
   cqLevel: 20,
@@ -375,16 +483,20 @@ export const initialSettings: Settings = {
   encoder: 'gpu',
   codec: null,
   storageLimit: 100,
+  unlimitedStorage: false,
+  excludeClipsFromStorageLimit: false,
+  autoDeleteOldContent: false,
+  autoDeleteAfterDays: 180,
+  autoDeleteClipsAndHighlights: false,
+  gameSubfolders: true,
   contentFolder: '',
   cacheFolder: '',
   inputDevices: [],
   outputDevices: [],
-  processAudioSources: [],
-  forceMonoInputSources: false,
-  inputNoiseSuppression: true,
   selectedDisplay: null, // Default to null (auto-select)
-  displayCaptureMethod: 'Auto',
   selectedOBSVersion: null, // null means automatic (latest non-beta)
+  hotkeyBrokerDeclinedVersion: null,
+  pipeWireRestoreToken: null,
   enableAi: true,
   autoGenerateHighlights: true,
   highlightKeepSeparateAudioTracks: false,
@@ -393,10 +505,13 @@ export const initialSettings: Settings = {
   startupWindowMode: 'Minimized',
   closeButtonAction: 'Minimize',
   receiveBetaUpdates: false,
+  showReleaseNotes: true,
   airplaneMode: false,
   recordingMode: 'Hybrid',
   replayBufferDuration: 30,
   replayBufferMaxSize: 1000,
+  alwaysOnReplayBuffer: false,
+  clearReplayBufferAfterSave: true,
   highlightPaddingBefore: 4,
   highlightPaddingAfter: 4,
   clipClearSegmentsAfterCreatingClip: false,
@@ -414,21 +529,34 @@ export const initialSettings: Settings = {
   showNewBadgeOnVideos: false,
   showGameBackground: true,
   showAudioWaveformInTimeline: true,
+  showBookmarksInFullscreen: true,
+  showVideoNavigation: false,
+  showClipToolsOnClips: false,
+  showLiveSessionCard: true,
+  discordRichPresence: false,
+  discordRichPresencePromptPending: false,
   enableSeparateAudioTracks: false,
   audioOutputMode: 'All',
+  applicationAudioCaptures: [],
+  webcamEnabled: false,
+  webcamDeviceId: null,
+  webcamX: 80,
+  webcamY: 80,
+  webcamSize: 20,
   videoQualityPreset: 'high',
   clipQualityPreset: 'standard',
   confirmBeforeDeleting: false,
   removeOriginalAfterCompression: false,
   discardSessionsWithoutBookmarks: false,
   disableWindowsGameMode: false,
+  splitSessionsIntoMatches: false,
   menuItems: DEFAULT_MENU_ITEMS,
   defaultMenuItem: 'Full Sessions',
   keybindings: [
-    { keys: [119], action: KeybindAction.CreateBookmark, enabled: true }, // 119 is F8
-    { keys: [120], action: KeybindAction.ToggleRecording, enabled: true }, // 120 is F9
-    { keys: [121], action: KeybindAction.SaveReplayBuffer, enabled: true }, // 121 is F10
-    { keys: [122], action: KeybindAction.TogglePreview, enabled: true }, // 122 is F11
+    { keys: [119], action: HotkeyAction.CreateBookmark, enabled: true }, // 119 is F8
+    { keys: [120], action: HotkeyAction.ToggleRecording, enabled: true }, // 120 is F9
+    { keys: [121], action: HotkeyAction.SaveReplayBuffer, enabled: true }, // 121 is F10
+    { keys: [122], action: HotkeyAction.TogglePreview, enabled: true }, // 122 is F11
   ],
   games: [],
   autoRecordGames: true,
@@ -444,6 +572,15 @@ export const initialSettings: Settings = {
     runescapeDragonwilds: { enabled: true },
     warThunder: { enabled: true },
     gta: { enabled: true },
+    rainbowSixSiege: { enabled: true },
+    wardogs: { enabled: true },
+    deadlock: { enabled: true },
+    battlefield6: { enabled: true },
+    valorant: { enabled: true },
+    overwatch: { enabled: true },
+    fortnite: { enabled: true },
+    theFinals: { enabled: true },
+    modernWarfare4: { enabled: true },
   },
 };
 
@@ -470,12 +607,14 @@ export interface SegmentCardProps {
   moveCard: (dragIndex: number, hoverIndex: number) => void;
   formatTime: (time: number) => string;
   isHovered: boolean;
-  setHoveredSegmentId: (id: number | null) => void;
+  segmentHover: HoverIntentHandlers<number>;
   removeSegment: (id: number) => void;
   audioTrackNames?: string[];
   audioTrackTypes?: AudioTrackType[];
-  onMutedAudioTracksChange?: (id: number, mutedTracks: number[]) => void;
-  onAudioTrackVolumesChange?: (id: number, volumes: Record<number, number>) => void;
+  onAudioMixChange?: (
+    id: number,
+    mix: Pick<Segment, 'mutedAudioTracks' | 'audioTrackVolumes'>,
+  ) => void;
 }
 
 export interface AiProgress {
@@ -489,6 +628,11 @@ export interface AiProgress {
 export interface MigrationStatus {
   isRunning: boolean;
   currentMigration: string | null;
+  step: number;
+  stepCount: number;
+  progress: number | null;
+  progressTotal: number | null;
+  progressUnit: string | null;
 }
 
 export interface GameResponse {

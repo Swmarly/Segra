@@ -1,6 +1,7 @@
 using Serilog;
 using Segra.Backend.App;
 using Segra.Backend.Platform;
+using System.Text.Json.Nodes;
 using System.Text.Json.Serialization;
 
 namespace Segra.Backend.Core.Models
@@ -22,12 +23,30 @@ namespace Segra.Backend.Core.Models
         public static Settings Instance => _instance;
         public bool _isBulkUpdating = false;
 
-        private string _contentFolder = Shared.PathUtils.Normalize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Segra"));
+        // On Linux, MyVideos is "" when ~/Videos doesn't exist. Runs during Settings init, so it must not throw.
+        public static string DefaultContentFolder()
+        {
+            string videos;
+            try
+            {
+                videos = Environment.GetFolderPath(Environment.SpecialFolder.MyVideos, Environment.SpecialFolderOption.Create);
+            }
+            catch (Exception)
+            {
+                videos = "";
+            }
+            if (string.IsNullOrEmpty(videos))
+                videos = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            return Shared.PathUtils.Normalize(Path.Combine(videos, "Segra"));
+        }
+
+        private string _contentFolder = DefaultContentFolder();
         private string _cacheFolder = Shared.PathUtils.Normalize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Segra"));
         private string _resolution = "1440p";
         private int _frameRate = 60;
         private bool _stretch4By3 = true;
         private bool _enableHdr = true;
+        private GpuPriority _gpuPriority = GpuPriority.Realtime;
         private int _bitrate = 50;
         private int _minBitrate = 35;
         private int _maxBitrate = 70;
@@ -37,14 +56,16 @@ namespace Segra.Backend.Core.Models
         private string _encoder = "gpu";
         private Codec? _codec = null; // Set in SelectDefaultCodec()
         private string? _selectedOBSVersion = null; // null means automatic (latest non-beta)
+        private string? _hotkeyBrokerDeclinedVersion = null; // bundled broker version whose install was declined or failed
+        private string? _pipeWireRestoreToken = null; // lets the Wayland screen-share portal skip its picker
         private bool _pendingOBSUpdate = false;
         private int _storageLimit = 100;
+        private bool _unlimitedStorage = false;
+        private bool _excludeClipsFromStorageLimit = false;
+        private bool _gameSubfolders = true;
         private List<DeviceSetting> _inputDevices = new List<DeviceSetting>();
         private List<DeviceSetting> _outputDevices = new List<DeviceSetting>();
-        private List<DeviceSetting> _processAudioSources = new List<DeviceSetting>();
-        private bool _forceMonoInputSources = false;
         private Display? _selectedDisplay = null;
-        private DisplayCaptureMethod _displayCaptureMethod = DisplayCaptureMethod.Auto;
         private WindowState? _lastWindowState = null;
         private bool _enableAi = true;
         private bool _autoGenerateHighlights = true;
@@ -54,13 +75,16 @@ namespace Segra.Backend.Core.Models
         private double _highlightPaddingAfter = 4;
         private bool _runOnStartup = false;
         private StartupWindowMode _startupWindowMode = StartupWindowMode.Minimized;
-        private CloseButtonAction _closeButtonAction = CloseButtonAction.Minimize;
+        // Linux has no tray, so closing to it left the app running with no visible way to quit
+        private CloseButtonAction _closeButtonAction = OperatingSystem.IsWindows() ? CloseButtonAction.Minimize : CloseButtonAction.Exit;
         private bool _receiveBetaUpdates = false;
         private bool _airplaneMode = false;
         private RecordingMode _recordingMode = RecordingMode.Hybrid;
         private int _replayBufferDuration = 30;
         private int _replayBufferMaxSize = 1000;
-        private List<Keybind> _keybindings;
+        private bool _alwaysOnReplayBuffer = false;
+        private bool _clearReplayBufferAfterSave = true;
+        private List<Hotkey> _hotkeys;
         private List<GameSetting> _games = new List<GameSetting>();
         private bool _autoRecordGames = true;
         private Auth _auth = new Auth();
@@ -79,9 +103,12 @@ namespace Segra.Backend.Core.Models
         private bool _showNewBadgeOnVideos = false;
         private bool _showGameBackground = true;
         private bool _showAudioWaveformInTimeline = true;
+        private bool _showBookmarksInFullscreen = true;
+        private bool _showVideoNavigation = false;
+        private bool _showLiveSessionCard = true;
         private bool _enableSeparateAudioTracks = false;
         private AudioOutputMode _audioOutputMode = AudioOutputMode.All;
-        private bool _inputNoiseSuppression = true;
+        private List<AppAudioCapture> _applicationAudioCaptures = new List<AppAudioCapture>();
         private string _videoQualityPreset = "high";
         private string _clipQualityPreset = "standard";
         private bool _confirmBeforeDeleting = false;
@@ -95,21 +122,21 @@ namespace Segra.Backend.Core.Models
             .ToList();
         private string _defaultMenuItem = "Full Sessions";
 
-        private static List<Keybind> GetDefaultKeybindings()
+        private static List<Hotkey> GetDefaultHotkeys()
         {
-            return new List<Keybind>
+            return new List<Hotkey>
             {
-                new Keybind(new List<int> { 119 }, KeybindAction.CreateBookmark, true), // 119 is F8
-                new Keybind(new List<int> { 120 }, KeybindAction.ToggleRecording, true), // 120 is F9
-                new Keybind(new List<int> { 121 }, KeybindAction.SaveReplayBuffer, true), // 121 is F10
-                new Keybind(new List<int> { 122 }, KeybindAction.TogglePreview, true) // 122 is F11
+                new Hotkey(new List<int> { 119 }, HotkeyAction.CreateBookmark, true), // 119 is F8
+                new Hotkey(new List<int> { 120 }, HotkeyAction.ToggleRecording, true), // 120 is F9
+                new Hotkey(new List<int> { 121 }, HotkeyAction.SaveReplayBuffer, true), // 121 is F10
+                new Hotkey(new List<int> { 122 }, HotkeyAction.TogglePreview, true) // 122 is F11
             };
         }
 
         public Settings()
         {
             SetDefaultResolution();
-            _keybindings = GetDefaultKeybindings();
+            _hotkeys = GetDefaultHotkeys();
         }
 
         public void BeginBulkUpdate()
@@ -164,10 +191,12 @@ namespace Segra.Backend.Core.Models
             set
             {
                 string normalized = Shared.PathUtils.Normalize(value);
-                bool hasChanged = Instance._contentFolder != normalized;
+                bool hasChanged = _contentFolder != normalized;
 
                 _contentFolder = normalized;
-                Instance._contentFolder = normalized;
+
+                // UpdateSettings deserializes a copy; only the instance itself may apply the change
+                if (!ReferenceEquals(this, Instance)) return;
 
                 if (hasChanged || AppState.Instance.Content.Count == 0)
                 {
@@ -231,6 +260,16 @@ namespace Segra.Backend.Core.Models
             set
             {
                 _enableHdr = value;
+            }
+        }
+
+        [JsonPropertyName("gpuPriority")]
+        public GpuPriority GpuPriority
+        {
+            get => _gpuPriority;
+            set
+            {
+                _gpuPriority = value;
             }
         }
 
@@ -316,6 +355,10 @@ namespace Segra.Backend.Core.Models
             }
         }
 
+        // Codec replaced by the startup fallback, restored once it is available again
+        [JsonPropertyName("unavailableCodec")]
+        public Codec? UnavailableCodec { get; set; }
+
         [JsonPropertyName("storageLimit")]
         public int StorageLimit
         {
@@ -323,6 +366,46 @@ namespace Segra.Backend.Core.Models
             set
             {
                 _storageLimit = value;
+            }
+        }
+
+        // Turns off the storage limit cleanup. The low drive space stop while recording still applies.
+        [JsonPropertyName("unlimitedStorage")]
+        public bool UnlimitedStorage
+        {
+            get => _unlimitedStorage;
+            set
+            {
+                _unlimitedStorage = value;
+            }
+        }
+
+        [JsonPropertyName("excludeClipsFromStorageLimit")]
+        public bool ExcludeClipsFromStorageLimit
+        {
+            get => _excludeClipsFromStorageLimit;
+            set
+            {
+                _excludeClipsFromStorageLimit = value;
+            }
+        }
+
+        [JsonPropertyName("autoDeleteOldContent")]
+        public bool AutoDeleteOldContent { get; set; } = false;
+
+        [JsonPropertyName("autoDeleteAfterDays")]
+        public int AutoDeleteAfterDays { get; set; } = 180;
+
+        [JsonPropertyName("autoDeleteClipsAndHighlights")]
+        public bool AutoDeleteClipsAndHighlights { get; set; } = false;
+
+        [JsonPropertyName("gameSubfolders")]
+        public bool GameSubfolders
+        {
+            get => _gameSubfolders;
+            set
+            {
+                _gameSubfolders = value;
             }
         }
 
@@ -347,14 +430,8 @@ namespace Segra.Backend.Core.Models
         }
 
         [JsonPropertyName("processAudioSources")]
-        public List<DeviceSetting> ProcessAudioSources
-        {
-            get => _processAudioSources;
-            set
-            {
-                _processAudioSources = value;
-            }
-        }
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public List<DeviceSetting>? ProcessAudioSources { get; set; }
 
         [JsonPropertyName("selectedDisplay")]
         public Display? SelectedDisplay
@@ -363,19 +440,6 @@ namespace Segra.Backend.Core.Models
             set
             {
                 _selectedDisplay = value;
-            }
-        }
-
-        [JsonPropertyName("displayCaptureMethod")]
-        public DisplayCaptureMethod DisplayCaptureMethod
-        {
-            get => _displayCaptureMethod;
-            set
-            {
-                if (_displayCaptureMethod != value)
-                {
-                    _displayCaptureMethod = value;
-                }
             }
         }
 
@@ -533,6 +597,9 @@ namespace Segra.Backend.Core.Models
             }
         }
 
+        [JsonPropertyName("showReleaseNotes")]
+        public bool ShowReleaseNotes { get; set; } = true;
+
         [JsonPropertyName("airplaneMode")]
         public bool AirplaneMode
         {
@@ -573,7 +640,7 @@ namespace Segra.Backend.Core.Models
         }
 
         // When false, Segra won't automatically start recording when a game launches.
-        // Explicit per-game entries (Record == true) still record, and manual recording still works.
+        // Per-game entries with Record == true still record, and manual recording still works.
         [JsonPropertyName("autoRecordGames")]
         public bool AutoRecordGames
         {
@@ -619,31 +686,31 @@ namespace Segra.Backend.Core.Models
             }
         }
 
-        [JsonPropertyName("forceMonoInputSources")]
-        public bool ForceMonoInputSources
+        // Keeps a display replay buffer running whenever no game or manual recording is active.
+        [JsonPropertyName("alwaysOnReplayBuffer")]
+        public bool AlwaysOnReplayBuffer
         {
-            get => _forceMonoInputSources;
-            set
-            {
-                if (_forceMonoInputSources != value)
-                {
-                    _forceMonoInputSources = value;
-                }
-            }
+            get => _alwaysOnReplayBuffer;
+            set => _alwaysOnReplayBuffer = value;
         }
 
-        [JsonPropertyName("inputNoiseSuppression")]
-        public bool InputNoiseSuppression
+        // When false, saving a replay keeps the buffer, so saves can overlap.
+        [JsonPropertyName("clearReplayBufferAfterSave")]
+        public bool ClearReplayBufferAfterSave
         {
-            get => _inputNoiseSuppression;
-            set
-            {
-                if (_inputNoiseSuppression != value)
-                {
-                    _inputNoiseSuppression = value;
-                }
-            }
+            get => _clearReplayBufferAfterSave;
+            set => _clearReplayBufferAfterSave = value;
         }
+
+        // Legacy global flags, read only by the "per_device_input_options" migration, which copies them
+        // onto each input device and nulls them out. Do not use these for anything else.
+        [JsonPropertyName("forceMonoInputSources")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? ForceMonoInputSources { get; set; }
+
+        [JsonPropertyName("inputNoiseSuppression")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public bool? InputNoiseSuppression { get; set; }
 
         [JsonPropertyName("auth")]
         public Auth Auth
@@ -848,6 +915,47 @@ namespace Segra.Backend.Core.Models
             }
         }
 
+        [JsonPropertyName("showBookmarksInFullscreen")]
+        public bool ShowBookmarksInFullscreen
+        {
+            get => _showBookmarksInFullscreen;
+            set
+            {
+                if (_showBookmarksInFullscreen != value)
+                {
+                    _showBookmarksInFullscreen = value;
+                }
+            }
+        }
+
+        [JsonPropertyName("showVideoNavigation")]
+        public bool ShowVideoNavigation
+        {
+            get => _showVideoNavigation;
+            set => _showVideoNavigation = value;
+        }
+
+        [JsonPropertyName("showClipToolsOnClips")]
+        public bool ShowClipToolsOnClips { get; set; } = false;
+
+        // Only set by editing settings.json: enables browser shortcuts such as F12 (DevTools) and F5 (reload)
+        [JsonPropertyName("enableFrontendDebugShortcuts")]
+        public bool EnableFrontendDebugShortcuts { get; set; } = false;
+
+        [JsonPropertyName("showLiveSessionCard")]
+        public bool ShowLiveSessionCard
+        {
+            get => _showLiveSessionCard;
+            set => _showLiveSessionCard = value;
+        }
+
+        [JsonPropertyName("discordRichPresence")]
+        public bool DiscordRichPresence { get; set; } = false;
+
+        // Backend-owned: an install from before Discord Rich Presence existed has not been asked about it yet
+        [JsonPropertyName("discordRichPresencePromptPending")]
+        public bool DiscordRichPresencePromptPending { get; set; } = false;
+
         [JsonPropertyName("enableSeparateAudioTracks")]
         public bool EnableSeparateAudioTracks
         {
@@ -873,6 +981,34 @@ namespace Segra.Backend.Core.Models
                 }
             }
         }
+
+        // Apps captured as separate application audio sources
+        [JsonPropertyName("applicationAudioCaptures")]
+        public List<AppAudioCapture> ApplicationAudioCaptures
+        {
+            get => _applicationAudioCaptures;
+            set
+            {
+                _applicationAudioCaptures = value ?? new List<AppAudioCapture>();
+            }
+        }
+
+        [JsonPropertyName("webcamEnabled")]
+        public bool WebcamEnabled { get; set; } = false;
+
+        [JsonPropertyName("webcamDeviceId")]
+        public string? WebcamDeviceId { get; set; } = null;
+
+        // Top-left of the overlay in percent of the canvas; default is the bottom-right corner
+        [JsonPropertyName("webcamX")]
+        public double WebcamX { get; set; } = 80;
+
+        [JsonPropertyName("webcamY")]
+        public double WebcamY { get; set; } = 80;
+
+        // Percent of the canvas width
+        [JsonPropertyName("webcamSize")]
+        public double WebcamSize { get; set; } = 20;
 
         [JsonPropertyName("videoQualityPreset")]
         public string VideoQualityPreset
@@ -954,6 +1090,9 @@ namespace Segra.Backend.Core.Models
             }
         }
 
+        [JsonPropertyName("splitSessionsIntoMatches")]
+        public bool SplitSessionsIntoMatches { get; set; } = false;
+
         [JsonPropertyName("selectedOBSVersion")]
         public string? SelectedOBSVersion
         {
@@ -963,6 +1102,36 @@ namespace Segra.Backend.Core.Models
                 if (_selectedOBSVersion != value)
                 {
                     _selectedOBSVersion = value;
+                }
+            }
+        }
+
+        // Backend-owned: set when the automatic hotkey broker install is declined or fails, so the
+        // prompt is not repeated for the same broker version. Not applied from frontend updates.
+        [JsonPropertyName("hotkeyBrokerDeclinedVersion")]
+        public string? HotkeyBrokerDeclinedVersion
+        {
+            get => _hotkeyBrokerDeclinedVersion;
+            set
+            {
+                if (_hotkeyBrokerDeclinedVersion != value)
+                {
+                    _hotkeyBrokerDeclinedVersion = value;
+                }
+            }
+        }
+
+        // Backend-owned: the portal's restore token from the last Wayland display capture,
+        // so the next recording reuses the picked screen. Not applied from frontend updates.
+        [JsonPropertyName("pipeWireRestoreToken")]
+        public string? PipeWireRestoreToken
+        {
+            get => _pipeWireRestoreToken;
+            set
+            {
+                if (_pipeWireRestoreToken != value)
+                {
+                    _pipeWireRestoreToken = value;
                 }
             }
         }
@@ -1036,19 +1205,19 @@ namespace Segra.Backend.Core.Models
         }
 
         [JsonPropertyName("keybindings")]
-        public List<Keybind> Keybindings
+        public List<Hotkey> Hotkeys
         {
-            get => _keybindings;
+            get => _hotkeys;
             set
             {
-                _keybindings = value ?? GetDefaultKeybindings();
+                _hotkeys = value ?? GetDefaultHotkeys();
 
                 // Ensure all default actions exist
-                foreach (var defaultKeybind in GetDefaultKeybindings())
+                foreach (var defaultHotkey in GetDefaultHotkeys())
                 {
-                    if (!_keybindings.Any(k => k.Action == defaultKeybind.Action))
+                    if (!_hotkeys.Any(k => k.Action == defaultHotkey.Action))
                     {
-                        _keybindings.Add(defaultKeybind);
+                        _hotkeys.Add(defaultHotkey);
                     }
                 }
             }
@@ -1072,6 +1241,31 @@ namespace Segra.Backend.Core.Models
         public required string Name { get; set; }
         [JsonPropertyName("volume")]
         public float Volume { get; set; } = 1.0f; // Default volume for all devices initially
+
+        // Input devices only
+        [JsonPropertyName("noiseSuppression")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool NoiseSuppression { get; set; }
+
+        [JsonPropertyName("forceMono")]
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+        public bool ForceMono { get; set; }
+    }
+
+    public record AppAudioCapture
+    {
+        [JsonPropertyName("exe")]
+        public required string Exe { get; init; }
+
+        [JsonPropertyName("volume")]
+        public float Volume { get; init; } = 1f;
+
+        [JsonPropertyName("name")]
+        public required string Name { get; init; }
+
+        // Full exe path, used to show the icon when the app is not running
+        [JsonPropertyName("path")]
+        public string? Path { get; init; }
     }
 
     // Equality comparer for DeviceSetting based on Id and Name
@@ -1082,7 +1276,8 @@ namespace Segra.Backend.Core.Models
             if (ReferenceEquals(x, y)) return true;
             if (ReferenceEquals(x, null) || ReferenceEquals(y, null))
                 return false;
-            return x.Id == y.Id && x.Name == y.Name && x.Volume == y.Volume;
+            return x.Id == y.Id && x.Name == y.Name && x.Volume == y.Volume
+                && x.NoiseSuppression == y.NoiseSuppression && x.ForceMono == y.ForceMono;
         }
 
         public int GetHashCode(DeviceSetting obj)
@@ -1115,6 +1310,8 @@ namespace Segra.Backend.Core.Models
     internal class Recording
     {
         private readonly object _bookmarksLock = new();
+        private readonly object _matchesLock = new();
+        private readonly List<GameMatch> _matches = [];
 
         [JsonPropertyName("startTime")]
         public DateTime StartTime { get; set; }
@@ -1142,6 +1339,9 @@ namespace Segra.Backend.Core.Models
         [JsonPropertyName("isUsingGameHook")]
         public bool IsUsingGameHook { get; set; }
 
+        [JsonPropertyName("isUsingWindowCapture")]
+        public bool IsUsingWindowCapture { get; set; }
+
         [JsonPropertyName("exePath")]
         public string? ExePath { get; set; }
 
@@ -1157,6 +1357,21 @@ namespace Segra.Backend.Core.Models
         [JsonPropertyName("audioTrackTypes")]
         public List<string>? AudioTrackTypes { get; set; }
 
+        // Global settings at start, so the frontend can flag changes that only apply to the next recording
+        [JsonPropertyName("startSettings")]
+        public JsonObject? StartSettings { get; set; }
+
+        // The Split Sessions Into Matches setting when the recording started
+        [JsonIgnore]
+        public bool SplitIntoMatches { get; set; }
+
+        // Webcam layout at start, with the session's webcam file when there is one
+        [JsonIgnore]
+        public WebcamLayer? Webcam { get; set; }
+
+        // Lets saved replays pick up bookmarks that integrations add after the save
+        public event Action<Bookmark>? BookmarkAdded;
+
         public void AddBookmark(Bookmark bookmark)
         {
             lock (_bookmarksLock)
@@ -1164,6 +1379,83 @@ namespace Segra.Backend.Core.Models
                 Bookmarks.Add(bookmark);
             }
             AppState.Instance.NotifyRecordingUpdated();
+            BookmarkAdded?.Invoke(bookmark);
+        }
+
+        public List<Bookmark> GetBookmarks()
+        {
+            lock (_bookmarksLock)
+            {
+                return [.. Bookmarks];
+            }
+        }
+
+        // Saved replays keep their copies, only added bookmarks reach them
+        public void UpdateBookmarks(Action<List<Bookmark>> update)
+        {
+            lock (_bookmarksLock)
+            {
+                update(Bookmarks);
+            }
+            AppState.Instance.NotifyRecordingUpdated();
+        }
+
+        public void AddMatch(GameMatch match)
+        {
+            lock (_matchesLock)
+            {
+                _matches.Add(match);
+            }
+        }
+
+        public void UpdateMatch(GameMatch match, Action<GameMatch> update)
+        {
+            lock (_matchesLock)
+            {
+                update(match);
+            }
+        }
+
+        public List<GameMatch> GetMatches()
+        {
+            lock (_matchesLock)
+            {
+                return _matches.Select(m => m.Clone()).ToList();
+            }
+        }
+
+        private readonly object _filesLock = new();
+        // Files the recording continued in after a split, with when each one started
+        private readonly List<(string Path, TimeSpan Start)> _splitFiles = [];
+
+        public void AddSplitFile(string path, TimeSpan start)
+        {
+            lock (_filesLock)
+            {
+                _splitFiles.Add((Segra.Backend.Shared.PathUtils.Normalize(path), start));
+            }
+        }
+
+        // Every file of the recording in order, starting with FilePath, with when each one started
+        public List<(string Path, TimeSpan Start)> GetFiles()
+        {
+            lock (_filesLock)
+            {
+                return [(FilePath!, TimeSpan.Zero), .. _splitFiles];
+            }
+        }
+
+        // The file being written now and where it starts in the recording
+        [JsonIgnore]
+        public (string? Path, TimeSpan Start) CurrentFile
+        {
+            get
+            {
+                lock (_filesLock)
+                {
+                    return _splitFiles.Count > 0 ? _splitFiles[^1] : (FilePath, TimeSpan.Zero);
+                }
+            }
         }
 
         [JsonPropertyName("duration")]
@@ -1206,6 +1498,7 @@ namespace Segra.Backend.Core.Models
 
         public string Game { get; set; } = string.Empty;
         public List<Bookmark> Bookmarks { get; set; } = new List<Bookmark>();
+        public List<GameMatch>? Matches { get; set; }
 
         public void AddBookmark(Bookmark bookmark)
         {
@@ -1235,7 +1528,7 @@ namespace Segra.Backend.Core.Models
 
         public DateTime CreatedAt { get; set; }
 
-        public string? UploadId { get; set; }
+        public string? UploadUrl { get; set; }
 
         public int? IgdbId { get; set; }
 
@@ -1260,6 +1553,33 @@ namespace Segra.Backend.Core.Models
         public bool IsImported { get; set; } = false;
 
         public bool Compressed { get; set; } = false;
+
+        public WebcamLayer? Webcam { get; set; }
+    }
+
+    // A webcam recorded next to the video, shown on top of it in the editor and in clips
+    public class WebcamLayer
+    {
+        private string _filePath = string.Empty;
+        public string FilePath
+        {
+            get => _filePath;
+            set => _filePath = Segra.Backend.Shared.PathUtils.Normalize(value ?? string.Empty);
+        }
+
+        // Seconds into the video where the webcam video starts
+        public double Offset { get; set; }
+
+        // Top-left in percent of the video, size in percent of its width (16:9 box)
+        public double X { get; set; }
+        public double Y { get; set; }
+        public double Size { get; set; }
+
+        public bool Hidden { get; set; }
+
+        // The session's webcam output stopped on its own during the recording
+        [JsonIgnore]
+        public bool Failed { get; set; }
     }
 
     internal class AudioDevice : IEquatable<AudioDevice>
@@ -1330,7 +1650,7 @@ namespace Segra.Backend.Core.Models
         }
     }
 
-    [JsonConverter(typeof(JsonStringEnumConverter))]
+    [JsonConverter(typeof(JsonStringEnumConverter<RecordingMode>))]
     public enum RecordingMode
     {
         Session,
@@ -1338,29 +1658,28 @@ namespace Segra.Backend.Core.Models
         Hybrid
     }
 
-    [JsonConverter(typeof(JsonStringEnumConverter))]
+    [JsonConverter(typeof(JsonStringEnumConverter<GpuPriority>))]
+    public enum GpuPriority
+    {
+        High,
+        Realtime
+    }
+
+    [JsonConverter(typeof(JsonStringEnumConverter<StartupWindowMode>))]
     public enum StartupWindowMode
     {
         Normal,
         Minimized
     }
 
-    [JsonConverter(typeof(JsonStringEnumConverter))]
+    [JsonConverter(typeof(JsonStringEnumConverter<CloseButtonAction>))]
     public enum CloseButtonAction
     {
         Minimize,
         Exit
     }
 
-    [JsonConverter(typeof(JsonStringEnumConverter))]
-    public enum DisplayCaptureMethod
-    {
-        Auto,
-        DXGI,
-        WGC
-    }
-
-    [JsonConverter(typeof(JsonStringEnumConverter))]
+    [JsonConverter(typeof(JsonStringEnumConverter<AudioOutputMode>))]
     public enum AudioOutputMode
     {
         All,
@@ -1403,7 +1722,8 @@ namespace Segra.Backend.Core.Models
     }
 
     // A single entry in the unified per-game settings list. Replaces the old whitelist/blacklist:
-    // Record == true means "always record this game" (old whitelist), false means "never record" (old blacklist).
+    // Record == true means "always record this game" (old whitelist), false means "never record" (old blacklist),
+    // null follows AutoRecordGames (played games are added this way).
     // Each override is null when the game inherits the corresponding global setting.
     public class GameSetting
     {
@@ -1428,7 +1748,7 @@ namespace Segra.Backend.Core.Models
         public string? CustomIcon { get; set; }
 
         [JsonPropertyName("record")]
-        public bool Record { get; set; } = true;
+        public bool? Record { get; set; } = true;
 
         [JsonPropertyName("qualityOverride")]
         public GameQualityOverride? QualityOverride { get; set; }
@@ -1446,6 +1766,18 @@ namespace Segra.Backend.Core.Models
         // audio (desktop/game capture), independent of the player's own in-game/OS volume.
         [JsonPropertyName("volumeOverride")]
         public float? VolumeOverride { get; set; }
+
+        [JsonPropertyName("highlightPaddingOverride")]
+        public GameHighlightPaddingOverride? HighlightPaddingOverride { get; set; }
+    }
+
+    public class GameHighlightPaddingOverride
+    {
+        [JsonPropertyName("before")]
+        public double Before { get; set; } = 4;
+
+        [JsonPropertyName("after")]
+        public double After { get; set; } = 4;
     }
 
     // Mirrors the global video quality settings. When Preset is "low"/"standard"/"high" the concrete
@@ -1560,6 +1892,42 @@ namespace Segra.Backend.Core.Models
             RunescapeDragonwilds ??= new GameIntegrationSettings(true);
             WarThunder ??= new GameIntegrationSettings(true);
             Gta ??= new GameIntegrationSettings(true);
+            RainbowSixSiege ??= new GameIntegrationSettings(true);
+            Wardogs ??= new GameIntegrationSettings(true);
+            Deadlock ??= new GameIntegrationSettings(true);
+            Battlefield6 ??= new GameIntegrationSettings(true);
+            Valorant ??= new GameIntegrationSettings(true);
+            Overwatch ??= new GameIntegrationSettings(true);
+            Fortnite ??= new GameIntegrationSettings(true);
+            TheFinals ??= new GameIntegrationSettings(true);
+            ModernWarfare4 ??= new GameIntegrationSettings(true);
         }
+
+        [JsonPropertyName("rainbowSixSiege")]
+        public GameIntegrationSettings RainbowSixSiege { get; set; } = new GameIntegrationSettings(true);
+
+        [JsonPropertyName("wardogs")]
+        public GameIntegrationSettings Wardogs { get; set; } = new GameIntegrationSettings(true);
+
+        [JsonPropertyName("deadlock")]
+        public GameIntegrationSettings Deadlock { get; set; } = new GameIntegrationSettings(true);
+
+        [JsonPropertyName("battlefield6")]
+        public GameIntegrationSettings Battlefield6 { get; set; } = new GameIntegrationSettings(true);
+
+        [JsonPropertyName("valorant")]
+        public GameIntegrationSettings Valorant { get; set; } = new GameIntegrationSettings(true);
+
+        [JsonPropertyName("overwatch")]
+        public GameIntegrationSettings Overwatch { get; set; } = new GameIntegrationSettings(true);
+
+        [JsonPropertyName("fortnite")]
+        public GameIntegrationSettings Fortnite { get; set; } = new GameIntegrationSettings(true);
+
+        [JsonPropertyName("theFinals")]
+        public GameIntegrationSettings TheFinals { get; set; } = new GameIntegrationSettings(true);
+
+        [JsonPropertyName("modernWarfare4")]
+        public GameIntegrationSettings ModernWarfare4 { get; set; } = new GameIntegrationSettings(true);
     }
 }

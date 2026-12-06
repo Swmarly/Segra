@@ -5,14 +5,21 @@ import { Content, ContentType } from '../Models/types';
 import { useScroll } from '../Context/ScrollContext';
 import { useLayoutEffect, useRef, useState, useMemo, useEffect, useCallback } from 'react';
 import type { LucideIcon } from 'lucide-react';
-import { FileUp, Trash2 } from 'lucide-react';
+import { FileUp, Merge, Trash2 } from 'lucide-react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
-import ContentFilters, { SortOption } from './ContentFilters';
+import ContentFilters, { ALL_GAMES, GameOption, IMPORTED, SortOption } from './ContentFilters';
+import { useSettings } from '../Context/SettingsContext';
+import { gameIconSource } from '../Utils/GameIconSource';
 import { useModal } from '../Context/ModalContext';
 import { useImports } from '../Context/ImportContext';
 import Button from './Button';
+import MergeModal from './MergeModal';
+import EmptyLibraryState from './EmptyLibraryState';
 import { useDeleteConfirmation } from '../Hooks/useDeleteConfirmation';
+
+// Imports that carried no Segra metadata have no game, so they are only listed under Imported
+const isUnknownImport = (item: Content) => item.isImported && item.game === 'Unknown';
 
 // Escape a filename for use inside a CSS attribute-selector string. Windows
 // filenames can't contain " or \, but escape defensively all the same.
@@ -42,7 +49,7 @@ export default function ContentPage({
   const state = useAppState();
   const { setSelectedVideo } = useSelectedVideo();
   const { scrollPositions, setScrollPosition } = useScroll();
-  const { isModalOpen } = useModal();
+  const { isModalOpen, openModal, closeModal } = useModal();
   const confirmDelete = useDeleteConfirmation();
   const { imports } = useImports();
   const containerRef = useRef<HTMLDivElement>(null);
@@ -63,12 +70,15 @@ export default function ContentPage({
     () => state.content.filter((video) => video.type === contentType),
     [state.content, contentType],
   );
-  const [selectedGames, setSelectedGames] = useState<string[]>(() => {
+  const { games: gameSettings, airplaneMode } = useSettings();
+  const [selectedGame, setSelectedGame] = useState<string>(() => {
     try {
-      const saved = localStorage.getItem(`${sectionId}-filters`);
-      return saved ? JSON.parse(saved) : [];
+      const saved = JSON.parse(localStorage.getItem(`${sectionId}-filters`) ?? 'null');
+      // Older versions stored a multi-select array
+      if (Array.isArray(saved)) return saved.length === 1 ? saved[0] : ALL_GAMES;
+      return typeof saved === 'string' ? saved : ALL_GAMES;
     } catch {
-      return [];
+      return ALL_GAMES;
     }
   });
 
@@ -81,38 +91,46 @@ export default function ContentPage({
     }
   });
 
-  const uniqueGames = useMemo(() => {
-    const games = contentItems.map((item) => item.game);
-    const uniqueGameList = [...new Set(games)].sort();
-    // Add "Imported" to the list if any items are imported
-    if (contentItems.some((item) => item.isImported)) {
-      return ['Imported', ...uniqueGameList];
+  const gameOptions = useMemo(() => {
+    const iconFor = (item: Content) =>
+      gameIconSource(item.game, item.igdbId, state.gameList, gameSettings, airplaneMode);
+
+    const options = new Map<string, GameOption>();
+    for (const item of contentItems) {
+      if (isUnknownImport(item)) continue;
+      const existing = options.get(item.game);
+      if (existing) existing.count++;
+      else
+        options.set(item.game, { key: item.game, name: item.game, icon: iconFor(item), count: 1 });
     }
-    return uniqueGameList;
-  }, [contentItems]);
+    const sorted = [...options.values()].sort(
+      (a, b) => b.count - a.count || a.name.localeCompare(b.name),
+    );
+
+    const importedCount = contentItems.filter((item) => item.isImported).length;
+    return importedCount > 0
+      ? [...sorted, { key: IMPORTED, name: 'Imported', icon: null, count: importedCount }]
+      : sorted;
+  }, [contentItems, state.gameList, gameSettings, airplaneMode]);
 
   useEffect(() => {
-    const availableFilters = new Set(uniqueGames);
-
-    setSelectedGames((prev) => {
-      const validFilters = prev.filter((game) => availableFilters.has(game));
-      return validFilters.length === prev.length ? prev : validFilters;
-    });
-  }, [uniqueGames]);
+    if (selectedGame !== ALL_GAMES && !gameOptions.some((g) => g.key === selectedGame)) {
+      setSelectedGame(ALL_GAMES);
+    }
+  }, [gameOptions, selectedGame]);
 
   const filteredItems = useMemo(() => {
     let filtered = [...contentItems];
 
-    if (selectedGames.length > 0) {
-      filtered = filtered.filter((item) => {
-        if (selectedGames.includes('Imported') && item.isImported) {
-          return true;
-        }
-        return selectedGames.filter((g) => g !== 'Imported').includes(item.game);
-      });
+    if (selectedGame !== ALL_GAMES) {
+      filtered = filtered.filter((item) =>
+        selectedGame === IMPORTED
+          ? item.isImported
+          : !isUnknownImport(item) && item.game === selectedGame,
+      );
     }
 
-    filtered.sort((a, b) => {
+    const byOption = (a: (typeof filtered)[number], b: (typeof filtered)[number]) => {
       switch (sortOption) {
         case 'newest':
           return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
@@ -134,23 +152,22 @@ export default function ContentPage({
         default:
           return 0;
       }
-    });
+    };
+
+    // A compressed copy shares its original's date, so ties put the compressed copy first
+    filtered.sort((a, b) => byOption(a, b) || Number(b.compressed) - Number(a.compressed));
 
     return filtered;
-  }, [contentItems, selectedGames, sortOption]);
+  }, [contentItems, selectedGame, sortOption]);
 
-  const handleGameFilterChange = (games: string[]) => {
-    setSelectedGames(games);
-    localStorage.setItem(`${sectionId}-filters`, JSON.stringify(games));
+  const handleGameFilterChange = (game: string) => {
+    setSelectedGame(game);
+    setSelectedItems(new Set());
   };
 
   const handleSortChange = (option: SortOption) => {
     setSortOption(option);
     localStorage.setItem(`${sectionId}-sort`, JSON.stringify(option));
-  };
-
-  const handlePlay = (video: Content) => {
-    setSelectedVideo(video);
   };
 
   const handleCardClick = useCallback(
@@ -167,13 +184,16 @@ export default function ContentPage({
         });
       } else {
         if (selectedItems.size === 0) {
-          handlePlay(video);
+          setSelectedVideo(
+            video,
+            filteredItems.map((item) => item.id),
+          );
         } else {
           setSelectedItems(new Set());
         }
       }
     },
-    [isCtrlPressed, selectedItems.size],
+    [isCtrlPressed, selectedItems.size, setSelectedVideo, filteredItems],
   );
 
   const handleDeleteSelected = useCallback(() => {
@@ -191,6 +211,64 @@ export default function ContentPage({
       },
     });
   }, [selectedItems, confirmDelete]);
+
+  // Whether a selection can be merged without re-encoding, keyed by its sorted ids
+  const [mergeChecks, setMergeChecks] = useState<Record<string, boolean>>({});
+  const requestedMergeChecks = useRef(new Set<string>());
+  const selectionKey = useMemo(() => [...selectedItems].sort().join(','), [selectedItems]);
+  const mergeIsFast: boolean | undefined = mergeChecks[selectionKey];
+
+  useEffect(() => {
+    if (selectedItems.size < 2 || requestedMergeChecks.current.has(selectionKey)) return;
+    const timer = setTimeout(() => {
+      requestedMergeChecks.current.add(selectionKey);
+      sendMessageToBackend('CheckMerge', { Ids: selectionKey.split(',') });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [selectionKey, selectedItems.size]);
+
+  useEffect(() => {
+    const handleMergeCheck = (event: CustomEvent<{ method: string; content: any }>) => {
+      if (event.detail.method !== 'MergeCheck') return;
+      const { ids, fast } = event.detail.content as { ids: string[]; fast: boolean };
+      setMergeChecks((prev) => ({ ...prev, [[...ids].sort().join(',')]: fast }));
+    };
+    window.addEventListener('websocket-message', handleMergeCheck as EventListener);
+    return () => window.removeEventListener('websocket-message', handleMergeCheck as EventListener);
+  }, []);
+
+  // Re-encoding hours of video takes far too long, so sessions only merge when they can be copied
+  const isSessionPage = contentType === 'Session';
+  const isMergeDisabled = selectedItems.size < 2 || (isSessionPage && mergeIsFast !== true);
+  const mergeHint =
+    selectedItems.size < 2
+      ? 'Select at least two to merge'
+      : mergeIsFast !== false
+        ? undefined
+        : isSessionPage
+          ? 'These were recorded with different video or audio settings. Merging them would mean re-encoding, which takes too long for full sessions.'
+          : 'These were recorded with different video settings, so they get re-encoded with your clip settings.';
+
+  const handleMergeSelected = () => {
+    const items = contentItems
+      .filter((item) => selectedItems.has(item.id))
+      .sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+    if (items.length < 2) return;
+
+    openModal(
+      <MergeModal
+        items={items}
+        slow={mergeIsFast === false}
+        onMerge={(ids) => {
+          sendMessageToBackend('MergeContent', { Ids: ids });
+          setSelectedItems(new Set());
+          closeModal();
+        }}
+        onClose={closeModal}
+      />,
+      { size: 'lg' },
+    );
+  };
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -485,6 +563,16 @@ export default function ContentPage({
   const progressValues = Object.values(progressItems);
   const hasProgress = progressValues.length > 0;
 
+  const iconByGame = new Map(gameOptions.map((g) => [g.key, g.icon]));
+  const gameIconFor = (video: Content) => ({
+    src: iconByGame.get(video.game) ?? null,
+    kind: isUnknownImport(video)
+      ? ('import' as const)
+      : video.game === 'Manual Recording'
+        ? ('display' as const)
+        : ('game' as const),
+  });
+
   return (
     <div
       ref={containerRef}
@@ -494,7 +582,7 @@ export default function ContentPage({
     >
       <div className="flex justify-between items-center mb-4">
         <div className="flex items-center gap-3">
-          <h1 className="text-3xl font-bold">{title}</h1>
+          <h1 className="text-[1.75rem] font-bold">{title}</h1>
         </div>
         <div className="flex items-center gap-2">
           {headerActions}
@@ -510,18 +598,19 @@ export default function ContentPage({
             </Button>
           )}
           <ContentFilters
-            uniqueGames={uniqueGames}
+            games={gameOptions}
+            totalCount={contentItems.length}
             onGameFilterChange={handleGameFilterChange}
             onSortChange={handleSortChange}
             sectionId={sectionId}
-            selectedGames={selectedGames}
+            selectedGame={selectedGame}
             sortOption={sortOption}
           />
         </div>
       </div>
 
       {contentItems.length > 0 || hasProgress ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 2xl:grid-cols-5 gap-4">
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 min-[90rem]:grid-cols-4 min-[112.5rem]:grid-cols-5 gap-4">
           {isProgressVisible && progressCardElement}
 
           {filteredItems.map((video) => (
@@ -533,14 +622,12 @@ export default function ContentPage({
               isSelected={selectedItems.has(video.id)}
               isSelectionMode={isCtrlPressed || selectedItems.size > 0 || marqueeRect !== null}
               isHighlighted={video.id === highlightedContentId}
+              gameIcon={gameIconFor(video)}
             />
           ))}
         </div>
       ) : (
-        <div className="flex flex-col items-center justify-center h-64 text-gray-500">
-          <Icon size={60} className="mb-4" />
-          <p className="text-xl">No {title.toLowerCase()} found</p>
-        </div>
+        <EmptyLibraryState contentType={contentType} Icon={Icon} />
       )}
 
       {marqueeRect && (
@@ -567,6 +654,21 @@ export default function ContentPage({
             className="fixed bottom-3 left-1/2 -translate-x-1/2 bg-base-300 border border-base-400 rounded-xl px-4 py-2 flex items-center gap-3 shadow-lg z-50"
           >
             <span className="text-sm text-gray-300">{selectedItems.size} Selected</span>
+            <span
+              className={`inline-flex ${mergeHint ? 'tooltip tooltip-top tooltip-primary [&::before]:delay-200 [&::after]:delay-200' : ''}`}
+              data-tip={mergeHint}
+            >
+              <Button
+                variant="primary"
+                size="sm"
+                className="h-8"
+                disabled={isMergeDisabled}
+                onClick={handleMergeSelected}
+              >
+                <Merge size={16} />
+                {mergeIsFast === false && !isSessionPage ? 'Merge (slow)' : 'Merge'}
+              </Button>
+            </span>
             <Button variant="danger" size="sm" className="h-8" onClick={handleDeleteSelected}>
               <Trash2 size={16} />
               Delete

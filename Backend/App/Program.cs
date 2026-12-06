@@ -3,7 +3,6 @@ using Velopack;
 using Photino.NET;
 using System.IO.Pipes;
 using Segra.Backend.Api;
-using Photino.NET.Server;
 using Segra.Backend.Core;
 using System.Diagnostics;
 using System.Drawing;
@@ -17,6 +16,7 @@ using System.Reflection;
 using System.Runtime.InteropServices;
 #if WINDOWS
 using Segra.Backend.Windows.GameMode;
+using Segra.Backend.Windows.Input;
 using Segra.Backend.Windows.Power;
 using Segra.Backend.Windows.WebView2;
 #endif
@@ -30,31 +30,10 @@ namespace Segra.Backend.App
         static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
 
         [DllImport("user32.dll")]
-        static extern bool SetProcessDPIAware();
-
-        [DllImport("user32.dll")]
         static extern uint GetDpiForSystem();
 
         [DllImport("user32.dll")]
         static extern int GetSystemMetrics(int nIndex);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        static extern int GetWindowLong(IntPtr hWnd, int nIndex);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
-
-        [DllImport("user32.dll")]
-        static extern IntPtr MonitorFromWindow(IntPtr hwnd, uint dwFlags);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        static extern bool GetMonitorInfo(IntPtr hMonitor, ref MONITORINFO lpmi);
 
         [DllImport("user32.dll")]
         static extern bool SetForegroundWindow(IntPtr hWnd);
@@ -71,31 +50,15 @@ namespace Segra.Backend.App
         [DllImport("kernel32.dll")]
         static extern uint GetCurrentThreadId();
 
-        const int SW_HIDE = 0;
         const int SW_RESTORE = 9;
         const int SM_CXFULLSCREEN = 16;
         const int SM_CYFULLSCREEN = 17;
-        const int GWL_STYLE = -16;
-        const int GWL_EXSTYLE = -20;
-        const int WS_OVERLAPPEDWINDOW = 0x00CF0000;
-        const int WS_CAPTION = 0x00C00000;
-        const int WS_THICKFRAME = 0x00040000;
-        const int WS_MINIMIZEBOX = 0x00020000;
-        const int WS_MAXIMIZEBOX = 0x00010000;
-        const int WS_SYSMENU = 0x00080000;
-        const int WS_EX_DLGMODALFRAME = 0x00000001;
-        const int WS_EX_CLIENTEDGE = 0x00000200;
-        const int WS_EX_STATICEDGE = 0x00020000;
-        const uint MONITOR_DEFAULTTONEAREST = 2;
-        const uint SWP_FRAMECHANGED = 0x0020;
-        const uint SWP_SHOWWINDOW = 0x0040;
-        static readonly IntPtr HWND_TOPMOST = new(-1);
-        static readonly IntPtr HWND_NOTOPMOST = new(-2);
 #endif
         public static bool IsFirstRun { get; private set; } = false;
         private static readonly AutoResetEvent ShowWindowEvent = new(false);
         public static bool hasLoadedInitialSettings = false;
         public static PhotinoWindow? Window { get; private set; }
+        private static PhotinoApplication? App;
         private static readonly string LogFilePath =
           Segra.Backend.Shared.PathUtils.Normalize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Segra", "logs.log"));
         private const string PipeName = "Segra_SingleInstance";
@@ -110,12 +73,19 @@ namespace Segra.Backend.App
         [STAThread]
         static void Main(string[] args)
         {
+#if WINDOWS
+            // Elevated helper mode: install the UIAccess hotkey broker, then exit. Runs before logging
+            // (the main instance holds the log file) and before the single-instance handshake.
+            if (args.Contains(Segra.Backend.Windows.Input.HotkeyBroker.HotkeyBrokerInstaller.InstallArgument))
+            {
+                Environment.ExitCode = Segra.Backend.Windows.Input.HotkeyBroker.HotkeyBrokerInstaller.RunInstallElevated();
+                return;
+            }
+#endif
+
             PlatformServices.Initialize();
 
-#if WINDOWS
-            // Set process DPI aware to ensure we capture at physical resolution
-            SetProcessDPIAware();
-#else
+#if !WINDOWS
             // Re-exec once with LD_LIBRARY_PATH set so libobs is loadable (never returns on first launch).
             Segra.Backend.Platform.Linux.LinuxObsRuntime.ConfigureAndReexecIfNeeded();
 #endif
@@ -144,6 +114,8 @@ namespace Segra.Backend.App
                 Console.WriteLine($"[DEBUG] Failed to kill existing instance: {ex.Message}");
             }
 #endif
+
+            WaitForPreviousInstance();
 
             // Try to create a named mutex - this will fail if another instance exists
             singleInstanceMutex = new Mutex(true, "SegraApplicationMutex", out bool createdNew);
@@ -229,27 +201,18 @@ namespace Segra.Backend.App
 #endif
 
                 // VS Code sets SEGRA_VSCODE=1 via launch.json; Visual Studio does not.
-                // In VS Code the Vite dev server runs separately, so PhotinoServer is not needed
-                // and its RunAsync() would otherwise open a spurious browser tab.
-                bool IsVSCodeDebug = Environment.GetEnvironmentVariable("SEGRA_VSCODE") == "1";
+                // In VS Code the Vite dev server runs separately, so the frontend server is not needed.
+                // A child process (self-restart) inherits the variable without the debugger, so require both.
                 bool IsDebugMode = Debugger.IsAttached;
+                bool IsVSCodeDebug = IsDebugMode && Environment.GetEnvironmentVariable("SEGRA_VSCODE") == "1";
 
-                string baseUrl = string.Empty;
-                if (!IsVSCodeDebug)
-                {
-                    PhotinoServer
-                        .CreateStaticFileServer(args, startPort: 44040, portRange: 100, webRootFolder: "wwwroot", out baseUrl)
-                        .RunAsync();
-                }
+                Task<string> frontendServer = IsVSCodeDebug ? Task.FromResult(string.Empty) : Task.Run(FrontendServer.Start);
 
-                string appBuildStamp = File.GetLastWriteTimeUtc(typeof(Program).Assembly.Location).Ticks.ToString();
                 // Version-stamped URL: WebKitGTK's disk cache persists across app updates and the
                 // static server sends no cache headers, so a bare /index.html can keep rendering
                 // the previous build's frontend until a manual refresh.
                 string? appVersion = Assembly.GetExecutingAssembly()
                     .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion;
-                string frontendCacheKey = $"{appVersion ?? "0"}-{appBuildStamp}";
-                appUrl = IsDebugMode ? "http://localhost:2882" : $"{baseUrl}/index.html?v={Uri.EscapeDataString(frontendCacheKey)}";
 
                 if (IsDebugMode)
                 {
@@ -284,8 +247,6 @@ namespace Segra.Backend.App
                     });
                 }
 
-                Log.Information("Serving React app at {AppUrl}", appUrl);
-
                 Task.Run(() =>
                 {
                     ContentServer.StartServer(ContentServer.Prefix);
@@ -293,16 +254,36 @@ namespace Segra.Backend.App
 
                 IsFirstRun = !SettingsService.LoadSettings();
                 hasLoadedInitialSettings = true;
-                AppState.Instance.Initialize();
-                SettingsService.SaveSettings();
+
+                // Runs alongside the window and webview startup instead of delaying them
+                Task stateInit = Task.Run(() =>
+                {
+                    try
+                    {
+                        AppState.Instance.GpuVendor = GeneralUtils.DetectGpuVendor();
+                        AppState.Instance.Initialize();
+                        SettingsService.SaveSettings();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error(ex, "Failed to initialize app state");
+                    }
+                });
+                // Picks up sessions still waiting to have their trimmed start freed
+                SpaceReclaimService.Start();
+                DiscordPresenceService.Refresh();
+                if (!string.IsNullOrEmpty(Settings.Instance.Auth.Jwt))
+                    UploadService.CheckStaleUploads();
+
                 if (IsFirstRun)
                 {
+                    // Default device selection needs the enumerated devices
+                    stateInit.Wait();
                     _ = SettingsService.LoadContentFromFolderIntoState(true);
                     PlatformServices.Startup.SetStartupStatus(true);
 #if WINDOWS
                     Settings.Instance.DisableWindowsGameMode = true;
 #endif
-                    AppState.Instance.GpuVendor = GeneralUtils.DetectGpuVendor();
                     SettingsService.SelectDefaultDevices();
                     _ = PresetsService.ApplyVideoPreset("high");
                     _ = PresetsService.ApplyClipPreset("standard");
@@ -321,7 +302,7 @@ namespace Segra.Backend.App
                         // fall back to the default so the app can still start.
                         Log.Error(ex, $"Content folder '{Settings.Instance.ContentFolder}' is not accessible, falling back to default");
                         var unreachableFolder = Settings.Instance.ContentFolder;
-                        Settings.Instance.ContentFolder = Shared.PathUtils.Normalize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyVideos), "Segra"));
+                        Settings.Instance.ContentFolder = Settings.DefaultContentFolder();
                         Directory.CreateDirectory(Settings.Instance.ContentFolder);
                         SettingsService.SaveSettings();
                         _ = Task.Run(() => MessageService.ShowModal(
@@ -356,58 +337,110 @@ namespace Segra.Backend.App
 
                 // Start WebSocket and Load Settings
                 Task.Run(MessageService.StartWebsocket);
+#if WINDOWS
+                // Native in-app audio playback (Windows only; makes Discord/OBS app-audio
+                // capture of the Segra window work). The frontend falls back to webview-rendered
+                // audio when this endpoint is absent (e.g. on Linux).
+                Task.Run(AudioStreamServer.StartAsync);
+#endif
                 Task.Run(StorageService.EnsureStorageBelowLimit);
+                StorageService.StartAutoDeleteTimer();
+                Task.Run(ContentMigrationService.CleanupInterruptedCopiesAsync);
+                Task.Run(ContentMigrationService.CleanupOrphanedWebcamFilesAsync);
 
                 // Check for updates
                 Task.Run(() => UpdateService.UpdateAppIfNecessary(forceCheck: true));
+                UpdateService.StartPeriodicUpdateCheck();
 
-                // Check if application was launched from startup. Only minimize to tray when the
-                // user has chosen the Minimized startup window mode; otherwise open normally.
-                bool startMinimized = IsLaunchedFromStartup() &&
-                    Settings.Instance.StartupWindowMode == StartupWindowMode.Minimized;
-                Log.Information($"Starting application{(startMinimized ? " minimized from startup" : "")}");
+                // Minimize to tray when relaunched after an automatic update, or when launched from
+                // startup with the Minimized startup window mode; otherwise open normally.
+                bool startMinimized = Environment.GetCommandLineArgs().Contains(UpdateService.RestartMinimizedArg)
+                    || (IsLaunchedFromStartup() && Settings.Instance.StartupWindowMode == StartupWindowMode.Minimized);
+                Log.Information($"Starting application{(startMinimized ? " minimized" : "")}");
 
                 // Tray icon (WinForms NotifyIcon on Windows; no-op on Linux)
-                PlatformServices.Tray.Initialize(
-                    onOpen: () => _ = ShowApplicationWindow(),
-                    onResetWindowSize: ResetWindowSize,
-                    onExit: () => { Shutdown(); Environment.Exit(0); },
-                    isWindowOpen: () => Window != null && !Window.Minimized);
+                PlatformServices.Tray.Initialize(new TrayActions
+                {
+                    Open = () => _ = ShowApplicationWindow(),
+                    StartRecording = () =>
+                    {
+                        Log.Information("Tray: starting display recording");
+                        _ = Task.Run(() => OBSService.StartRecording(startManually: true));
+                    },
+                    StopRecording = () =>
+                    {
+                        Log.Information("Tray: stopping recording");
+                        _ = Task.Run(() => OBSService.StopRecording(userRequested: true));
+                    },
+                    SaveReplay = () =>
+                    {
+                        Log.Information("Tray: saving replay buffer");
+                        OBSService.SaveReplayWithFeedback();
+                    },
+                    ToggleAutoRecordGames = () =>
+                    {
+                        Settings.Instance.AutoRecordGames = !Settings.Instance.AutoRecordGames;
+                        Log.Information($"Tray: AutoRecordGames set to '{Settings.Instance.AutoRecordGames}'");
+                        SettingsService.SaveSettings();
+                        _ = MessageService.SendSettingsToFrontend("Auto-record games toggled from the tray");
+                    },
+                    ResetWindowSize = ResetWindowSize,
+                    Exit = ExitApplication,
+                    IsRecording = () => AppState.Instance.Recording != null || AppState.Instance.PreRecording != null,
+                    CanStartRecording = () => OBSService.IsInitialized,
+                    CanSaveReplay = () => OBSService.CanSaveReplay,
+                    IsAutoRecordGamesEnabled = () => Settings.Instance.AutoRecordGames,
+                    CanResetWindowSize = IsWindowSizeChanged
+                });
 
 #if WINDOWS
                 // Start monitoring system power state changes (sleep/wake)
                 Task.Run(PowerModeMonitor.StartMonitoring);
-
-                // Ensure Windows Game Mode is off when the user has opted in (no-op otherwise).
                 Task.Run(GameModeService.EnforceDisabledIfEnabled);
 
                 // Run the OBS Initializer in a separate thread and application to make sure someting on the main thread doesn't block
-                // (KeybindCaptureService.Start() is called from OBSService.InitializeAsync once OBS is
+                // (HotkeyCaptureService.Start() is called from OBSService.InitializeAsync once OBS is
                 // ready, since hotkeys register through OBS's own hotkey system.)
                 // OBSWindow hosts the Win32 message pump the graphics-hook game_capture needs.
-                Task.Run(() => Application.Run(new OBSWindow()));
+                // Waits for the state init: OBS init ends by starting the always-on replay buffer,
+                // which needs the enumerated devices and displays.
+                stateInit.ContinueWith(_ => Application.Run(new OBSWindow()), TaskScheduler.Default);
 #else
                 // Linux libobs runs headless (no message pump needed); initialize OBS directly.
-                Task.Run(() => OBSService.InitializeAsync());
+                stateInit.ContinueWith(_ => OBSService.InitializeAsync(), TaskScheduler.Default);
 #endif
+
+                string frontendCacheKey = $"{appVersion ?? "0"}-{typeof(Program).Assembly.ManifestModule.ModuleVersionId}";
+                appUrl = IsDebugMode ? "http://localhost:2882" : $"{frontendServer.Result}/index.html?v={Uri.EscapeDataString(frontendCacheKey)}";
+                Log.Information("Serving React app at {AppUrl}", appUrl);
+
+                // The message loop outlives every window, so closing to tray can destroy the
+                // webview (and its ~275MB of processes) instead of just hiding it.
+                App = new PhotinoApplication
+                {
+                    NotificationsEnabled = false, // Notifications disabled due to it creating a second start menu entry with incorrect start path. See https://github.com/tryphotino/photino.NET/issues/85
+                    ShutdownMode = PhotinoShutdownMode.OnExplicitShutdown
+                };
 
                 if (!startMinimized)
                 {
-                    LoadFrontend();
+                    App.Startup += (sender, eventArgs) => CreateWindow();
                 }
 
-                // Wait for show window events
-                while (true)
+                // ShowWindowEvent is signalled from the single-instance pipe thread.
+                var showWindowThread = new Thread(() =>
                 {
-                    int signalIndex = WaitHandle.WaitAny([ShowWindowEvent]);
-                    Log.Information($"Signal received: {signalIndex}");
-                    if (signalIndex == 0)
+                    while (true)
                     {
+                        ShowWindowEvent.WaitOne();
                         Log.Information("Show window event triggered");
-                        ShowApplicationWindow().GetAwaiter().GetResult();
-                        Log.Information("Show window event completed");
+                        _ = ShowApplicationWindow();
                     }
-                }
+                })
+                { IsBackground = true, Name = "ShowWindowSignal" };
+                showWindowThread.Start();
+
+                App.Run(null);
             }
             catch (Exception ex)
             {
@@ -425,7 +458,7 @@ namespace Segra.Backend.App
 
             Log.Logger = new LoggerConfiguration()
                 .MinimumLevel.Debug()
-                .WriteTo.Debug()
+                .WriteTo.Debug(outputTemplate: "[{Timestamp:HH:mm:ss.fff} {Level:u3}] {Message:lj}{NewLine}{Exception}")
                 //.WriteTo.Debug(restrictedToMinimumLevel: Serilog.Events.LogEventLevel.Warning) // Remove restricted minimum level to show all logs but increase lag while debugging
                 .WriteTo.Sink(new TrimmingFileSink(LogFilePath, maxFileSizeBytes, trimTargetBytes, LogOutputTemplate))
                 .CreateLogger();
@@ -434,153 +467,43 @@ namespace Segra.Backend.App
         private static Size? _windowSizeBeforeFullscreen;
         private static Point? _windowLocationBeforeFullscreen;
         private static bool _wasMaximizedBeforeFullscreen;
-#if WINDOWS
-        private static bool _wasTopMostBeforeFullscreen;
-        private static int? _windowStyleBeforeFullscreen;
-        private static int? _windowExStyleBeforeFullscreen;
-        private static RECT? _windowRectBeforeFullscreen;
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct RECT
-        {
-            public int Left;
-            public int Top;
-            public int Right;
-            public int Bottom;
-
-            public readonly int Width => Right - Left;
-            public readonly int Height => Bottom - Top;
-        }
-
-        [StructLayout(LayoutKind.Sequential)]
-        struct MONITORINFO
-        {
-            public int cbSize;
-            public RECT rcMonitor;
-            public RECT rcWork;
-            public uint dwFlags;
-        }
-#endif
+        private static bool _isFullscreen;
         private static Point? _lastNormalLocation;
         private static Size? _lastNormalSize;
+        private static CancellationTokenSource? _windowStateSaveDebounceCts;
+        private const int WindowStateSaveDebounceMs = 5000;
 
         public static void SetFullscreen(bool enabled)
         {
             try
             {
-                if (Window == null) return;
-#if WINDOWS
-                IntPtr hWnd = Window.WindowHandle;
-                if (hWnd == IntPtr.Zero) return;
+                if (Window == null || enabled == _isFullscreen) return;
 
                 if (enabled)
                 {
-                    _wasMaximizedBeforeFullscreen = Window.Maximized;
-                    _wasTopMostBeforeFullscreen = Window.Topmost;
+                    _wasMaximizedBeforeFullscreen = Window.WindowState == PhotinoWindowState.Maximized;
                     _windowSizeBeforeFullscreen = Window.Size;
                     _windowLocationBeforeFullscreen = Window.Location;
-                    _windowStyleBeforeFullscreen = GetWindowLong(hWnd, GWL_STYLE);
-                    _windowExStyleBeforeFullscreen = GetWindowLong(hWnd, GWL_EXSTYLE);
-                    if (GetWindowRect(hWnd, out var rect))
-                    {
-                        _windowRectBeforeFullscreen = rect;
-                    }
-
-                    var monitorInfo = new MONITORINFO { cbSize = Marshal.SizeOf<MONITORINFO>() };
-                    IntPtr monitor = MonitorFromWindow(hWnd, MONITOR_DEFAULTTONEAREST);
-                    if (!GetMonitorInfo(monitor, ref monitorInfo))
-                    {
-                        monitorInfo.rcMonitor = new RECT
-                        {
-                            Left = 0,
-                            Top = 0,
-                            Right = GetSystemMetrics(SM_CXFULLSCREEN),
-                            Bottom = GetSystemMetrics(SM_CYFULLSCREEN)
-                        };
-                    }
-
-                    int style = _windowStyleBeforeFullscreen.Value
-                        & ~WS_OVERLAPPEDWINDOW
-                        & ~WS_CAPTION
-                        & ~WS_THICKFRAME
-                        & ~WS_MINIMIZEBOX
-                        & ~WS_MAXIMIZEBOX
-                        & ~WS_SYSMENU;
-                    int exStyle = _windowExStyleBeforeFullscreen.Value
-                        & ~WS_EX_DLGMODALFRAME
-                        & ~WS_EX_CLIENTEDGE
-                        & ~WS_EX_STATICEDGE;
-
-                    SetWindowLong(hWnd, GWL_STYLE, style);
-                    SetWindowLong(hWnd, GWL_EXSTYLE, exStyle);
-                    SetWindowPos(
-                        hWnd,
-                        HWND_TOPMOST,
-                        monitorInfo.rcMonitor.Left,
-                        monitorInfo.rcMonitor.Top,
-                        monitorInfo.rcMonitor.Width,
-                        monitorInfo.rcMonitor.Height,
-                        SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+                    _isFullscreen = true;
+                    Window.SetFullScreen(true);
                 }
                 else
                 {
-                    if (_windowStyleBeforeFullscreen.HasValue)
-                    {
-                        SetWindowLong(hWnd, GWL_STYLE, _windowStyleBeforeFullscreen.Value);
-                    }
-                    if (_windowExStyleBeforeFullscreen.HasValue)
-                    {
-                        SetWindowLong(hWnd, GWL_EXSTYLE, _windowExStyleBeforeFullscreen.Value);
-                    }
-
-                    if (_windowRectBeforeFullscreen.HasValue)
-                    {
-                        var rect = _windowRectBeforeFullscreen.Value;
-                        SetWindowPos(
-                            hWnd,
-                            _wasTopMostBeforeFullscreen ? HWND_TOPMOST : HWND_NOTOPMOST,
-                            rect.Left,
-                            rect.Top,
-                            rect.Width,
-                            rect.Height,
-                            SWP_FRAMECHANGED | SWP_SHOWWINDOW);
-                    }
+                    Window.SetFullScreen(false);
 
                     if (_wasMaximizedBeforeFullscreen)
                     {
                         Window.SetMaximized(true);
-                        return;
                     }
                     else if (_windowSizeBeforeFullscreen.HasValue && _windowLocationBeforeFullscreen.HasValue)
                     {
                         // Was not maximized, restore size and position
-                        Window.SetMaximized(false);
                         Window.SetSize(_windowSizeBeforeFullscreen.Value);
                         Window.SetLocation(_windowLocationBeforeFullscreen.Value);
                     }
-                    else
-                    {
-                        Window.SetMaximized(false);
-                    }
+
+                    _isFullscreen = false;
                 }
-#else
-                if (enabled)
-                {
-                    _wasMaximizedBeforeFullscreen = Window.Maximized;
-                    _windowSizeBeforeFullscreen = Window.Size;
-                    _windowLocationBeforeFullscreen = Window.Location;
-                    Window.SetMaximized(true);
-                }
-                else if (!_wasMaximizedBeforeFullscreen)
-                {
-                    Window.SetMaximized(false);
-                    if (_windowSizeBeforeFullscreen.HasValue && _windowLocationBeforeFullscreen.HasValue)
-                    {
-                        Window.SetSize(_windowSizeBeforeFullscreen.Value);
-                        Window.SetLocation(_windowLocationBeforeFullscreen.Value);
-                    }
-                }
-#endif
             }
             catch (Exception ex)
             {
@@ -588,30 +511,170 @@ namespace Segra.Backend.App
             }
         }
 
+        public const string AwaitPidArg = "--await-pid";
+        private const int RestartShutdownWaitMs = 10000;
+        private static int _restarting;
+
+        // A restarted instance waits for its predecessor to exit instead of handing off to it through the pipe.
+        private static void WaitForPreviousInstance()
+        {
+            string[] args = Environment.GetCommandLineArgs();
+            int index = Array.IndexOf(args, AwaitPidArg);
+            if (index < 0 || index + 1 >= args.Length || !int.TryParse(args[index + 1], out int pid))
+                return;
+
+            try
+            {
+                using var previous = Process.GetProcessById(pid);
+                if (!previous.WaitForExit(RestartShutdownWaitMs + 5000))
+                {
+                    // It already decided to exit; finish the job so this instance can take over.
+                    previous.Kill();
+                    previous.WaitForExit(5000);
+                }
+            }
+            catch (Exception)
+            {
+                // Already gone.
+            }
+        }
+
+        // Relaunches Segra and exits. libobs may be wedged, so shutdown gets a bounded wait and the exit is unconditional.
+        public static void Restart(string reason, bool minimized)
+        {
+            if (Interlocked.Exchange(ref _restarting, 1) == 1)
+                return;
+
+            Log.Information($"Restarting Segra: {reason}");
+            if (!LaunchSuccessor(minimized))
+            {
+                Interlocked.Exchange(ref _restarting, 0);
+                return;
+            }
+
+            if (!Task.Run(Shutdown).Wait(RestartShutdownWaitMs))
+                Log.Warning($"Shutdown did not finish within {RestartShutdownWaitMs / 1000}s; exiting anyway");
+
+            Environment.Exit(0);
+        }
+
+        // For libobs's crash handler: the process is already dying on the crashing thread, so no shutdown and no libobs calls.
+        public static void ExitAfterCrash(string reason, bool minimized)
+        {
+            Log.Fatal($"Fatal recorder error, relaunching Segra: {reason}");
+            if (Interlocked.Exchange(ref _restarting, 1) == 0)
+                LaunchSuccessor(minimized);
+
+            Log.CloseAndFlush();
+            Process.GetCurrentProcess().Kill();
+        }
+
+        private static bool LaunchSuccessor(bool minimized)
+        {
+            string? exePath = Environment.ProcessPath;
+            if (exePath == null)
+            {
+                Log.Error("Cannot restart: process path is unknown");
+                return false;
+            }
+
+            try
+            {
+                var startInfo = new ProcessStartInfo(exePath)
+                {
+                    UseShellExecute = false,
+                    WorkingDirectory = Path.GetDirectoryName(exePath) ?? AppContext.BaseDirectory
+                };
+                startInfo.ArgumentList.Add(AwaitPidArg);
+                startInfo.ArgumentList.Add(Environment.ProcessId.ToString());
+                if (minimized)
+                    startInfo.ArgumentList.Add(UpdateService.RestartMinimizedArg);
+
+                Process.Start(startInfo);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to launch the new Segra instance; staying up");
+                return false;
+            }
+        }
+
+        private static int _exiting;
+
+        // Closes the window the same way closing to tray does, so quitting feels instant, then shuts down in the background.
+        private static void ExitApplication()
+        {
+            if (Interlocked.Exchange(ref _exiting, 1) == 1)
+                return;
+
+            Task.Run(async () =>
+            {
+                try
+                {
+                    if (App != null)
+                        await App.Dispatcher.InvokeAsync(CloseWindowForExit);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning(ex, "Could not close the window before exiting");
+                }
+
+                try
+                {
+                    Shutdown();
+                }
+                finally
+                {
+                    Environment.Exit(0);
+                }
+            });
+        }
+
+        private static void CloseWindowForExit()
+        {
+            var window = Window;
+            if (window == null)
+                return;
+
+            ReleaseWindow();
+            window.Close();
+        }
+
+        // Shared by closing to tray and exiting.
+        private static void ReleaseWindow()
+        {
+            SaveWindowState();
+            _isFullscreen = false;
+            Window = null;
+        }
+
         private static void Shutdown()
         {
             Log.Information("Application shutting down.");
-            NativePlaybackAudioService.Stop();
+
+            // Cancel any pending debounced window-state save; the synchronous save below is final.
+            _windowStateSaveDebounceCts?.Cancel();
 
             SaveWindowState();
 
             // Stop any active recording first so OBS finalizes the file cleanly. Task.Run + block keeps
             // the awaits off the tray thread, whose WinForms SynchronizationContext would otherwise deadlock.
-            if (AppState.Instance.Recording != null || AppState.Instance.PreRecording != null)
+            // Skipped when the recorder is known to be dead: there is nothing to finalize and the stop may never return.
+            bool recorderLost = RecorderHealthService.IsRecorderLost;
+            if (!recorderLost && (AppState.Instance.Recording != null || AppState.Instance.PreRecording != null || AppState.Instance.IsFinishingRecording))
             {
                 Log.Information("Active recording detected during shutdown; stopping it before exit.");
-                try
-                {
-                    Task.Run(() => OBSService.StopRecording()).GetAwaiter().GetResult();
-                }
-                catch (Exception ex)
-                {
-                    Log.Error(ex, "Error stopping recording during shutdown");
-                }
+                OBSService.TryStopRecording(TimeSpan.FromSeconds(15));
             }
+            MatchSplitService.DeletePendingOriginal();
 
             // Shutdown OBS if it was initialized
-            OBSService.Shutdown();
+            OBSService.TryShutdown(TimeSpan.FromSeconds(recorderLost ? 5 : 10));
+
+#if WINDOWS
+            HotkeyCaptureService.ShutdownBroker();
+#endif
 
             Log.CloseAndFlush(); // Ensure all logs are written before the application exits
 
@@ -678,34 +741,31 @@ namespace Segra.Backend.App
             Window.Invoke(() =>
             {
                 Window.SetMinimized(false);
-                Window.SetTopMost(true);
             });
             await Task.Delay(200);
-            Window.Invoke(() => Window.SetTopMost(false));
+            Window.Invoke(() => Window.BringToFront());
             FocusApplicationWindow();
             Log.Information("Application window brought to foreground");
         }
 
         private static async Task ShowApplicationWindow()
         {
+            // A relaunch during the background shutdown must not bring back the window of the exiting instance.
+            if (Volatile.Read(ref _exiting) == 1)
+                return;
+
             Log.Information("Showing application window. Window is " + (Window == null ? "null" : "not null"));
             if (Window == null)
             {
-                // Schedule the foreground operations with a delay before calling LoadFrontend
-                _ = Task.Run(async () =>
-                {
-                    await Task.Delay(200);
-                    Log.Information("Bringing application window to foreground from scheduled task");
-                    await BringWindowToForegroundAsync();
-                });
+                if (App == null)
+                    return;
 
-                LoadFrontend();
+                // Native windows must all be created on the thread that created the first one.
+                // InvokeAsync so the WinForms tray thread never blocks on the dispatcher.
+                await App.Dispatcher.InvokeAsync(CreateWindow);
             }
-            else
-            {
-                Log.Information("Bringing application window to foreground. Window is not null");
-                await BringWindowToForegroundAsync();
-            }
+
+            await BringWindowToForegroundAsync();
         }
 
         public static void BringWindowToFront() => _ = ShowApplicationWindow();
@@ -745,19 +805,9 @@ namespace Segra.Backend.App
 #endif
         }
 
-        private static void HideApplicationWindow()
-        {
-            Window?.SetMinimized(true);
+        private static Stopwatch _windowCreateStopwatch = new();
 
-#if WINDOWS
-            IntPtr hWnd = Process.GetCurrentProcess().MainWindowHandle;
-            ShowWindow(hWnd, SW_HIDE); // Hides the window from the taskbar
-#endif
-
-            Log.Information("Application window hidden");
-        }
-
-        private static void LoadFrontend()
+        private static void CreateWindow()
         {
             Log.Information("Loading frontend, app url is " + appUrl);
 
@@ -782,12 +832,12 @@ namespace Segra.Backend.App
                 restoreMaximized = savedState.Maximized;
             }
 
-            // Initialize the PhotinoWindow
+            _windowCreateStopwatch = Stopwatch.StartNew();
             var windowBuilder = new PhotinoWindow();
 #if WINDOWS
             // Chromium/WebView2-only flags; WebKitGTK on Linux parses these natively and crashes on the
             // leading "--", so they must only be set on Windows.
-            string browserArgs = "--enable-blink-features=AudioVideoTracks --disable-http-cache";
+            string browserArgs = "--enable-blink-features=AudioVideoTracks";
 
             // Without this, Chromium runs system proxy auto-detection (WPAD) on launch and the
             // webview's first request to the local server stalls ~1s waiting for it. Only skip
@@ -797,10 +847,25 @@ namespace Segra.Backend.App
             {
                 browserArgs += " --no-proxy-server";
             }
+
+            // Set by the CI UI smoke test, since WebView2 ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS there
+            if (int.TryParse(Environment.GetEnvironmentVariable("SEGRA_DEVTOOLS_PORT"), out int devToolsPort))
+            {
+                browserArgs += $" --remote-debugging-port={devToolsPort}";
+            }
             windowBuilder = windowBuilder.SetBrowserControlInitParameters(browserArgs);
+
+            // PhotinoX defaults the WebView2 profile to %LOCALAPPDATA%\PhotinoX; keep using the
+            // Photino.NET path so existing logins and localStorage survive the upgrade.
+            windowBuilder = windowBuilder.SetUserDataFolder(
+                Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Photino"));
+
+            windowBuilder = windowBuilder
+                .SetBrowserAcceleratorKeysEnabled(Settings.Instance.EnableFrontendDebugShortcuts)
+                .SetGeneralAutofillEnabled(false)
+                .SetReputationCheckingRequired(false);
 #endif
             windowBuilder = windowBuilder
-                .SetNotificationsEnabled(false) // Disabled due to it creating a second start menu entry with incorrect start path. See https://github.com/tryphotino/photino.NET/issues/85
                 .SetUseOsDefaultSize(false)
                 .SetIconFile(iconFile)
                 .SetSize(windowSize)
@@ -820,50 +885,63 @@ namespace Segra.Backend.App
             }
 
             Window = windowBuilder
-                .RegisterWebMessageReceivedHandler((sender, message) =>
+                .RegisterWebMessageReceivedHandler((sender, args) =>
                 {
                     Window = (PhotinoWindow)sender!;
-                    _ = MessageService.HandleMessage(message);
+                    // Web messages arrive on the UI thread; keep handlers off it so a blocking call can't freeze the window.
+                    _ = Task.Run(() => MessageService.HandleMessage(args.Message));
                 })
-                .Load(appUrl);
+                .Load(appUrl!);
 
-            Log.Information("Window variable has been set");
-
-            // intentional space after name because of https://github.com/tryphotino/photino.NET/issues/106
-            Window.SetTitle("Segra ");
+            Window.SetTitle("Segra");
 
             // Track the last normal (not maximized/minimized) bounds so SaveWindowState can persist
-            // a sensible restore size even when the window is closed while maximized.
-            Window.RegisterLocationChangedHandler((sender, location) =>
+            // a sensible restore size even when the window is closed while maximized. The move/size
+            // events also debounce-persist the window state so a crash or force-kill doesn't lose
+            // the latest position/size.
+            Window.RegisterLocationChangedHandler((sender, e) =>
             {
-                if (Window != null && !Window.Maximized && !Window.Minimized)
+                if (Window != null && !_isFullscreen && Window.WindowState != PhotinoWindowState.Maximized &&
+                    Window.WindowState != PhotinoWindowState.Minimized)
                 {
-                    _lastNormalLocation = location;
+                    _lastNormalLocation = e.Location;
+                    ScheduleWindowStateSave();
                 }
             });
-            Window.RegisterSizeChangedHandler((sender, size) =>
+            Window.RegisterSizeChangedHandler((sender, e) =>
             {
-                if (Window != null && !Window.Maximized && !Window.Minimized)
+                if (Window != null && !_isFullscreen && Window.WindowState != PhotinoWindowState.Maximized &&
+                    Window.WindowState != PhotinoWindowState.Minimized)
                 {
-                    _lastNormalSize = size;
+                    _lastNormalSize = e.Size;
+                    ScheduleWindowStateSave();
                 }
             });
 
-            Window.RegisterWindowClosingHandler((sender, eventArgs) =>
+            // Maximizing doesn't pass the normal-bounds guard above (the window is already
+            // maximized when the size event fires), so schedule a save from the state events to
+            // persist Maximized=true. Restored is registered too for symmetry (e.g. restore-from-minimize).
+            Window.RegisterMaximizedHandler((sender, eventArgs) => ScheduleWindowStateSave());
+            Window.RegisterRestoredHandler((sender, eventArgs) => ScheduleWindowStateSave());
+
+            Window.RegisterClosingHandler((sender, e) =>
             {
+                ReleaseWindow();
+
+                if (Volatile.Read(ref _exiting) == 1)
+                    return;
+
                 if (Settings.Instance.CloseButtonAction == CloseButtonAction.Exit)
                 {
-                    Shutdown();
-                    Environment.Exit(0);
-                    return false;
+                    ExitApplication();
+                    return;
                 }
 
-                SaveWindowState();
-                HideApplicationWindow();
-                return true;
+                Log.Information("Application window closing to tray");
             });
 
-            Window.WaitForClose();
+            Window.Show();
+            Log.Information("Window shown in {Elapsed}ms", _windowCreateStopwatch.ElapsedMilliseconds);
         }
 
         private static Size GetDefaultWindowSize()
@@ -873,12 +951,30 @@ namespace Segra.Backend.App
             // OS display scale (e.g. 150% on 4K monitors) and clamp it to the usable screen area
             double displayScale = GetDpiForSystem() / 96.0;
             return new Size(
-                Math.Min((int)(1280 * displayScale), GetSystemMetrics(SM_CXFULLSCREEN)),
-                Math.Min((int)(720 * displayScale), GetSystemMetrics(SM_CYFULLSCREEN)));
+                Math.Min((int)(1360 * displayScale), GetSystemMetrics(SM_CXFULLSCREEN)),
+                Math.Min((int)(765 * displayScale), GetSystemMetrics(SM_CYFULLSCREEN)));
 #else
             // WebKitGTK handles DPI scaling itself; use a sensible default size.
-            return new Size(1280, 720);
+            return new Size(1360, 765);
 #endif
+        }
+
+        // Whether ResetWindowSize would change anything; the tray only offers it then.
+        private static bool IsWindowSizeChanged()
+        {
+            var window = Window;
+            if (window == null)
+            {
+                var saved = Settings.Instance.LastWindowState;
+                return saved != null && (saved.Maximized ||
+                    (saved.Width > 0 && saved.Height > 0 && new Size(saved.Width, saved.Height) != GetDefaultWindowSize()));
+            }
+
+            if (_isFullscreen || window.WindowState == PhotinoWindowState.Maximized)
+                return true;
+
+            Size? size = window.WindowState == PhotinoWindowState.Minimized ? _lastNormalSize : window.Size;
+            return size != GetDefaultWindowSize();
         }
 
         // Returns the window to its default size while keeping its position. Triggered from the tray menu.
@@ -945,15 +1041,40 @@ namespace Segra.Backend.App
             return false;
         }
 
+        // Persists the window bounds shortly after the user stops moving or resizing it.
+        // Photino fires the location/size handlers continuously while dragging, so the write is
+        // debounced (each new event resets the timer) and only runs after the drag settles.
+        private static void ScheduleWindowStateSave()
+        {
+            try
+            {
+                _windowStateSaveDebounceCts?.Cancel();
+                var cts = new CancellationTokenSource();
+                _windowStateSaveDebounceCts = cts;
+
+                _ = Task.Delay(WindowStateSaveDebounceMs, cts.Token).ContinueWith(_ =>
+                {
+                    if (!cts.Token.IsCancellationRequested && Window != null)
+                    {
+                        SaveWindowState();
+                    }
+                }, CancellationToken.None, TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Error scheduling window state save");
+            }
+        }
+
         private static void SaveWindowState()
         {
-            if (Window == null || Window.Minimized) return;
+            if (Window == null || Window.WindowState == PhotinoWindowState.Minimized) return;
 
             try
             {
-                bool maximized = Window.Maximized;
-                Point location = Window.Location;
-                Size size = Window.Size;
+                bool maximized = _isFullscreen ? _wasMaximizedBeforeFullscreen : Window.WindowState == PhotinoWindowState.Maximized;
+                Point location = _isFullscreen ? _windowLocationBeforeFullscreen ?? Window.Location : Window.Location;
+                Size size = _isFullscreen ? _windowSizeBeforeFullscreen ?? Window.Size : Window.Size;
 
                 // A maximized window reports its maximized bounds, so persist the last
                 // tracked normal bounds (or the previously saved ones) instead.
@@ -966,7 +1087,7 @@ namespace Segra.Backend.App
                         ?? (previous is { Width: > 0, Height: > 0 } ? new Size(previous.Width, previous.Height) : size);
                 }
 
-                Settings.Instance.LastWindowState = new WindowState
+                var windowState = new WindowState
                 {
                     X = location.X,
                     Y = location.Y,
@@ -975,7 +1096,18 @@ namespace Segra.Backend.App
                     Maximized = maximized
                 };
 
-                SettingsService.SaveSettings();
+                // Skip the disk write when nothing changed (e.g. a debounced save racing the
+                // close/exit handler, which already persisted the same bounds).
+                if (Settings.Instance.LastWindowState?.Equals(windowState) == true)
+                {
+                    return;
+                }
+
+                Settings.Instance.LastWindowState = windowState;
+
+                // Window-state saves run frequently (debounced on move/resize/maximize), so
+                // suppress the "Settings saved" log line for them.
+                SettingsService.SaveSettings(suppressLog: true);
             }
             catch (Exception ex)
             {
@@ -1005,10 +1137,9 @@ namespace Segra.Backend.App
                                         Window.Invoke(() =>
                                         {
                                             Window.SetMinimized(false);
-                                            Window.SetTopMost(true);
                                         });
                                         Thread.Sleep(200);
-                                        Window.Invoke(() => Window.SetTopMost(false));
+                                        Window.Invoke(() => Window.BringToFront());
                                         Log.Information("Window brought to foreground directly from pipe server");
                                     }
                                     else

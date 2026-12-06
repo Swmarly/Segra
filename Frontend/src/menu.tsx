@@ -16,7 +16,7 @@ import ContentMigrationCard from './Components/ContentMigrationCard';
 import ClippingCard from './Components/ClippingCard';
 import UpdateCard from './Components/UpdateCard';
 import UnavailableDeviceCard from './Components/UnavailableDeviceCard';
-import AnimatedCard from './Components/AnimatedCard';
+import StatusCardStack, { StatusCard } from './Components/StatusCardStack';
 import {
   Clapperboard,
   OctagonX,
@@ -48,23 +48,15 @@ const MENU_ICONS: Record<MenuItemId, LucideIcon> = {
 export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
   const settings = useSettings();
   const appState = useAppState();
-  const { hasLoadedObs, recording, preRecording } = appState;
+  const { hasLoadedObs, recording, preRecording, alwaysOnBufferActive } = appState;
   const { updateInfo } = useUpdate();
   const { aiProgress } = useAiHighlights();
   const { obsDownloadProgress } = useObsDownload();
-  const { migrations: contentMigrations, isMigrating } = useContentMigration();
+  const { migrations: contentMigrations } = useContentMigration();
+  const { uploads } = useUploads();
+  const { imports } = useImports();
+  const { clippingProgress } = useClipping();
   const [buttonCooldown, setButtonCooldown] = useState(false);
-  // Only show the "Starting OBS" indicator once OBS has been starting for a while,
-  // so a fast start doesn't cause a flash of the spinner.
-  const [showObsStarting, setShowObsStarting] = useState(false);
-
-  useEffect(() => {
-    if (!hasLoadedObs) {
-      const timeoutId = setTimeout(() => setShowObsStarting(true), 1000);
-      return () => clearTimeout(timeoutId);
-    }
-    setShowObsStarting(false);
-  }, [hasLoadedObs]);
 
   const buttonRefs = useRef<Record<string, HTMLDivElement | null>>({});
   const [indicatorPosition, setIndicatorPosition] = useState({ top: 12 });
@@ -127,6 +119,49 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
     return unavailableInput || unavailableOutput;
   };
 
+  const statusCards: StatusCard[] = [
+    ...(updateInfo ? [{ key: 'update', node: <UpdateCard /> }] : []),
+    ...Object.values(uploads).map((file) => ({
+      key: `upload:${file.uploadId}`,
+      node: <UploadCard upload={file} />,
+    })),
+    ...Object.values(imports).map((importItem) => ({
+      key: `import:${importItem.id}`,
+      node: <ImportCard importItem={importItem} />,
+    })),
+    ...Object.values(contentMigrations).map((migration) => ({
+      key: `migration:${migration.id}`,
+      node: <ContentMigrationCard migration={migration} />,
+    })),
+    ...(hasUnavailableDevices()
+      ? [{ key: 'unavailable-devices', node: <UnavailableDeviceCard /> }]
+      : []),
+    ...(preRecording || (recording && recording.endTime == null)
+      ? [
+          {
+            key: 'recording',
+            node: <RecordingCard recording={recording} preRecording={preRecording} />,
+            pinned: true,
+          },
+        ]
+      : []),
+    ...Object.values(clippingProgress).map((clipping) => ({
+      key: `clip:${clipping.id}`,
+      node: <ClippingCard clipping={clipping} />,
+    })),
+  ];
+
+  // Floats above the button without taking space, so it hides while a card sits flush on the button
+  const showAlwaysOnBuffer =
+    alwaysOnBufferActive &&
+    !recording &&
+    !preRecording &&
+    !updateInfo &&
+    Object.keys(uploads).length === 0 &&
+    Object.keys(imports).length === 0 &&
+    Object.keys(contentMigrations).length === 0 &&
+    Object.keys(clippingProgress).length === 0;
+
   return (
     <div className="bg-base-300 w-56 h-screen flex flex-col border-r border-base-400">
       {/* Menu Items */}
@@ -146,16 +181,12 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
           {visibleMenuItems.map(({ id }) => {
             const Icon = MENU_ICONS[id];
             const isActive = selectedMenu === id;
-            // Disable content navigation while a migration is moving files (paths are in flux);
-            // Settings stays enabled so the user can watch progress.
-            const isDisabled = isMigrating && id !== 'Settings';
 
             const buttonNode =
               id === 'Highlights' ? (
                 <Button
                   variant="nav"
                   className={`justify-between ${isActive ? 'text-primary' : ''}`}
-                  disabled={isDisabled}
                   onMouseDown={() => onSelectMenu(id)}
                 >
                   <span className="flex items-center gap-2">
@@ -186,7 +217,6 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
                 <Button
                   variant="nav"
                   className={isActive ? 'text-primary' : ''}
-                  disabled={isDisabled}
                   onMouseDown={() => onSelectMenu(id)}
                 >
                   <Icon className="w-5 h-5" />
@@ -214,110 +244,49 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
         </AnimatePresence>
       </div>
 
-      {/* Spacer to push content to the bottom */}
-      <div className="grow"></div>
-
       {/* Status Cards */}
-      <div className="mt-auto p-2 space-y-2">
-        <AnimatePresence>
-          {updateInfo && (
-            <AnimatedCard key="update-card">
-              <UpdateCard />
-            </AnimatedCard>
-          )}
-        </AnimatePresence>
-
-        <AnimatePresence>
-          {Object.values(useUploads().uploads).map((file) => (
-            <AnimatedCard key={file.fileName}>
-              <UploadCard upload={file} />
-            </AnimatedCard>
-          ))}
-        </AnimatePresence>
-
-        <AnimatePresence>
-          {Object.values(useImports().imports).map((importItem) => (
-            <AnimatedCard key={importItem.id}>
-              <ImportCard importItem={importItem} />
-            </AnimatedCard>
-          ))}
-        </AnimatePresence>
-
-        <AnimatePresence>
-          {Object.values(contentMigrations).map((migration) => (
-            <AnimatedCard key={migration.id}>
-              <ContentMigrationCard migration={migration} />
-            </AnimatedCard>
-          ))}
-        </AnimatePresence>
-
-        {/* Show warning if there are unavailable audio devices */}
-        <AnimatePresence>
-          {hasUnavailableDevices() && (
-            <AnimatedCard key="unavailable-device-card">
-              <UnavailableDeviceCard />
-            </AnimatedCard>
-          )}
-        </AnimatePresence>
-
-        <AnimatePresence>
-          {(preRecording || (recording && recording.endTime == null)) && (
-            <AnimatedCard key="recording-card">
-              <RecordingCard recording={recording} preRecording={preRecording} />
-            </AnimatedCard>
-          )}
-        </AnimatePresence>
-
-        <AnimatePresence>
-          {Object.values(useClipping().clippingProgress).map((clipping) => (
-            <AnimatedCard key={clipping.id}>
-              <ClippingCard clipping={clipping} />
-            </AnimatedCard>
-          ))}
-        </AnimatePresence>
-      </div>
+      <StatusCardStack cards={statusCards} />
 
       {/* OBS Loading Section */}
-      {!hasLoadedObs && (
+      {!hasLoadedObs && obsDownloadProgress !== null && obsDownloadProgress < 100 && (
         <div className="mb-4 flex flex-col items-center px-4">
-          {obsDownloadProgress !== null && obsDownloadProgress < 100 ? (
-            <>
-              <p className="text-center text-sm text-gray-300 mb-2">Downloading OBS</p>
-              <div className="w-full bg-base-200 rounded-full h-1.5">
-                <div
-                  className="h-1.5 rounded-full bg-primary transition-all duration-300"
-                  style={{ width: `${obsDownloadProgress}%` }}
-                ></div>
-              </div>
-              <p className="text-gray-500 text-xs mt-1">{obsDownloadProgress}%</p>
-            </>
-          ) : showObsStarting ? (
-            <div className="w-full bg-base-200 border border-base-400 border-opacity-75 rounded-lg px-3 py-3 flex flex-col items-center">
-              <div
-                style={{
-                  width: '3.5rem',
-                  height: '2rem',
-                }}
-                className="loading loading-infinity"
-              ></div>
-              <p className="text-center mt-2 disabled">Starting OBS</p>
-            </div>
-          ) : null}
+          <p className="text-center text-sm text-gray-300 mb-2">Downloading OBS</p>
+          <div className="w-full bg-base-200 rounded-full h-1.5">
+            <div
+              className="h-1.5 rounded-full bg-primary transition-all duration-300"
+              style={{ width: `${obsDownloadProgress}%` }}
+            ></div>
+          </div>
+          <p className="text-gray-500 text-xs mt-1">{obsDownloadProgress}%</p>
         </div>
       )}
 
       {/* Start and Stop Buttons */}
-      <div className="mb-4 px-4">
+      <div className="relative mb-4 px-4">
+        <AnimatePresence>
+          {showAlwaysOnBuffer && (
+            <motion.div
+              key="always-on-buffer"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              transition={{ duration: 0.2 }}
+              className="pointer-events-none absolute inset-x-0 bottom-full mb-2 flex items-center justify-center gap-1.5 text-xs leading-none text-gray-400"
+            >
+              <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-success" />
+              Replay Buffer
+            </motion.div>
+          )}
+        </AnimatePresence>
         <div className="flex flex-col items-center z-50">
           <Button
             variant="primary"
             className="w-full h-12"
             disabled={
-              buttonCooldown ||
-              !appState.hasLoadedObs ||
-              (appState.recording && recording && recording.endTime !== null)
+              buttonCooldown || (appState.recording && recording && recording.endTime !== null)
             }
             onClick={() => {
+              if (!appState.hasLoadedObs) return;
               setButtonCooldown(true);
               setTimeout(() => setButtonCooldown(false), 1000);
               sendMessageToBackend(
@@ -333,7 +302,7 @@ export default function Menu({ selectedMenu, onSelectMenu }: MenuProps) {
             ) : (
               <>
                 <Monitor className="w-4 h-4" />
-                Display Capture
+                Record Display
               </>
             )}
           </Button>

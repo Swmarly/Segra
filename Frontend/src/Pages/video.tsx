@@ -11,52 +11,46 @@ import { useSegments } from '../Context/SegmentsContext';
 import { useUploads } from '../Context/UploadContext';
 import { useModal } from '../Context/ModalContext';
 import UploadModal from '../Components/UploadModal';
-import type { LucideIcon } from 'lucide-react';
-import { Icon } from 'lucide-react';
-import { crosshair2Dot, soccerBall } from '@lucide/lab';
 import {
   Trash2,
+  FolderOpen,
+  Settings,
   SquarePlus,
-  Bookmark as BookmarkIcon,
   BookmarkPlus,
   Clapperboard,
-  HeartHandshake,
-  Swords,
   Pause,
   Play,
   RotateCcw,
   RotateCw,
   Upload,
-  Volume2,
-  VolumeX,
-  Volume1,
-  Maximize,
-  Minimize,
   ArrowLeft,
+  SkipBack,
+  SkipForward,
   Skull,
   Plus,
   Minus,
   ZoomIn,
   ZoomOut,
   Headphones,
-  Copy,
-  Check,
   ChevronDown,
 } from 'lucide-react';
+import { Volume1, Volume2, VolumeX, Maximize, Minimize, Copy, Check } from 'lucide';
+import { MorphIcon } from 'morphicons/react';
 import SegmentCard from '../Components/SegmentCard';
+import { useHoverIntent } from '../Hooks/useHoverIntent';
+import AudioTrackMixer, { AUDIO_TRACK_MENU_CLASS } from '../Components/AudioTrackMixer';
+import { hasCustomAudioMix, toggleTrackInMix } from '../Utils/AudioMixUtils';
 import { useAudioTracks } from '../Hooks/useAudioTracks';
+import { useNativeElementAudio } from '../Hooks/useNativeElementAudio';
 import { AnimatePresence, motion } from 'framer-motion';
 import Button from '../Components/Button';
 import { useDeleteConfirmation } from '../Hooks/useDeleteConfirmation';
-import AudioTrackIcon from '../Components/AudioTrackIcon';
-
-const Crosshair2Dot = React.forwardRef<SVGSVGElement, React.ComponentProps<typeof Icon>>(
-  (props, ref) => <Icon {...props} ref={ref} iconNode={crosshair2Dot} />,
-) as LucideIcon;
-
-const SoccerBall = React.forwardRef<SVGSVGElement, React.ComponentProps<typeof Icon>>(
-  (props, ref) => <Icon {...props} ref={ref} iconNode={soccerBall} />,
-) as LucideIcon;
+import HevcExtensionWarning from '../Components/HevcExtensionWarning';
+import WebcamOverlay from '../Components/WebcamOverlay';
+import WebcamToggle from '../Components/WebcamToggle';
+import MatchTooltip from '../Components/MatchTooltip';
+import { formatMatchStat, getMatchImage, matchResultTextClass } from '../Utils/MatchUtils';
+import { getIconMapping } from '../Utils/BookmarkIcons';
 
 // Converts time string in format "HH:MM:SS.mmm" to seconds
 const timeStringToSeconds = (timeStr: string): number => {
@@ -104,43 +98,14 @@ function renderWaveformRegion(
   }
 }
 
-const MIN_PLAYBACK_RATE = 0.25;
-const MAX_PLAYBACK_RATE = 4;
-const PLAYBACK_RATE_STEP = 0.25;
-const PLAYBACK_RATE_MARKS = [
-  { value: 0.25, label: '0.25x' },
-  { value: 1, label: '1x' },
-  { value: 2, label: '2x' },
-  { value: 3, label: '3x' },
-  { value: 4, label: '4x' },
-];
-const NATIVE_AUDIO_SYNC_INTERVAL_MS = 500;
-const UI_TIME_UPDATE_INTERVAL_MS = 100;
+const PLAYBACK_SPEEDS = Array.from({ length: 16 }, (_, index) => (index + 1) / 4);
 const formatPlaybackRateLabel = (rate: number) => `${rate}x`;
-const clampPlaybackRate = (rate: number) =>
-  Math.max(MIN_PLAYBACK_RATE, Math.min(MAX_PLAYBACK_RATE, rate));
-
-const DEFAULT_ICON_MAPPING: Record<BookmarkType, LucideIcon> = {
-  Manual: BookmarkIcon,
-  Kill: Crosshair2Dot,
-  Goal: SoccerBall,
-  Assist: HeartHandshake,
-  Death: Skull,
-};
-
-const GAME_ICON_OVERRIDES: Record<number, Partial<Record<BookmarkType, LucideIcon>>> = {
-  115: { Kill: Swords }, // League of Legends
-};
-
-function getIconMapping(igdbId?: number): Record<BookmarkType, LucideIcon> {
-  if (igdbId && GAME_ICON_OVERRIDES[igdbId]) {
-    return { ...DEFAULT_ICON_MAPPING, ...GAME_ICON_OVERRIDES[igdbId] };
-  }
-  return DEFAULT_ICON_MAPPING;
-}
+const PLAYER_BUTTON_CLASS =
+  'flex items-center justify-center p-1.5 rounded-full text-white/90 cursor-pointer transition-colors hover:text-white hover:bg-white/15 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent';
 
 function TopInfoBar({ video }: { video: Content }) {
   const { setSelectedVideo } = useSelectedVideo();
+
   const created = new Date(video.createdAt);
   const isValidDate = !isNaN(created.getTime());
   const locale = Intl.DateTimeFormat().resolvedOptions().locale?.toLowerCase() || '';
@@ -172,21 +137,19 @@ function TopInfoBar({ video }: { video: Content }) {
       </Button>
       <div className="flex items-center gap-2 overflow-hidden">
         <span className="whitespace-nowrap">
-          Created: {createdDateStr}
+          {createdDateStr}
           {createdTimeStr ? ` ${createdTimeStr}` : ''}
         </span>
         <span>•</span>
-        <span className="whitespace-nowrap">Size: {video.fileSize}</span>
+        <span className="whitespace-nowrap">{video.fileSize}</span>
         <span>•</span>
-        <span className="flex items-center gap-1 min-w-0">
-          <span className="whitespace-nowrap">Location:</span>
-          <a
-            className="text-gray-300 cursor-pointer hover:underline hover:text-gray-200 truncate"
-            onClick={() => openFileLocation(video.filePath)}
-          >
-            {video.filePath}
-          </a>
-        </span>
+        <a
+          className="flex items-center gap-1 min-w-0 text-gray-300 cursor-pointer hover:text-gray-200 group"
+          onClick={() => openFileLocation(video.filePath)}
+        >
+          <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+          <span className="truncate group-hover:underline">{video.filePath}</span>
+        </a>
       </div>
     </div>
   );
@@ -211,7 +174,37 @@ export default function VideoComponent({ video }: { video: Content }) {
   const appState = useAppState();
   const updateSettings = useSettingsUpdater();
   const { uploads } = useUploads();
-  const { openModal, closeModal } = useModal();
+  const { openModal, closeModal, isModalOpen } = useModal();
+  const { setSelectedVideo, playlist } = useSelectedVideo();
+
+  // Skip items deleted since the list was opened
+  const siblings = useMemo(() => {
+    const byId = new Map(appState.content.map((c) => [c.id, c]));
+    return playlist.map((id) => byId.get(id)).filter((c): c is Content => !!c);
+  }, [playlist, appState.content]);
+  const index = siblings.findIndex((c) => c.id === video.id);
+  const prev = index > 0 ? siblings[index - 1] : null;
+  const next = index >= 0 && index < siblings.length - 1 ? siblings[index + 1] : null;
+  const hasPlaylist = settings.showVideoNavigation && siblings.length > 1 && index >= 0;
+  const showClipTools =
+    settings.showClipToolsOnClips || (video.type !== 'Clip' && video.type !== 'Highlight');
+
+  // Shift+P / Shift+N, like YouTube playlists
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement;
+      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)
+        return;
+      if (isModalOpen || !e.shiftKey || e.ctrlKey || e.altKey || e.metaKey || e.repeat) return;
+      const key = e.key.toLowerCase();
+      const goTo = key === 'p' ? prev : key === 'n' ? next : null;
+      if (!goTo) return;
+      e.preventDefault();
+      setSelectedVideo(goTo);
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [prev, next, isModalOpen, setSelectedVideo]);
   const confirmDelete = useDeleteConfirmation();
   const {
     segments,
@@ -231,15 +224,20 @@ export default function VideoComponent({ video }: { video: Content }) {
   const pendingScrollRef = useRef<number | null>(null);
   const zoomAnimationRef = useRef<number>(0);
   const speedButtonRef = useRef<HTMLButtonElement | null>(null);
-  const speedPopoverRef = useRef<HTMLDivElement | null>(null);
+  const speedDropdownRef = useRef<HTMLDivElement | null>(null);
+  const audioTracksDropdownRef = useRef<HTMLDivElement | null>(null);
   const waveformCanvasRef = useRef<HTMLCanvasElement>(null);
   const peaksRef = useRef<number[] | null>(null);
   const peaksMaxRef = useRef<number>(128);
   const waveformStateRef = useRef({ pixelsPerSecond: 0, duration: 0 });
   const waveformBufferRef = useRef({ regionLeft: 0, regionRight: 0 });
+  const [waveformVersion, setWaveformVersion] = useState(0);
 
   // Audio tracks
   const audioTracks = useAudioTracks(videoRef, video);
+  // Single-track content (clips, default recordings): route the video element's own audio
+  // through the native sink so Discord/OBS app-audio capture includes it.
+  useNativeElementAudio(videoRef, video);
   const [showAudioTracks, setShowAudioTracks] = useState(false);
   const [timelineAudioMenu, setTimelineAudioMenu] = useState<{
     segId: number;
@@ -267,7 +265,9 @@ export default function VideoComponent({ video }: { video: Content }) {
   const [videoScale, setVideoScale] = useState(1);
   const [videoTranslate, setVideoTranslate] = useState({ x: 0, y: 0 });
   const [isPanning, setIsPanning] = useState(false);
-  const [showSpeedPopover, setShowSpeedPopover] = useState(false);
+  const [videoUndecodable, setVideoUndecodable] = useState(false);
+  useEffect(() => setVideoUndecodable(false), [video.filePath]);
+  const [showSpeedMenu, setShowSpeedMenu] = useState(false);
   const videoPanStartRef = useRef<{ x: number; y: number } | null>(null);
   const panMovedRef = useRef(false);
   const videoScaleRef = useRef<number>(videoScale);
@@ -276,22 +276,20 @@ export default function VideoComponent({ video }: { video: Content }) {
     videoScaleRef.current = videoScale;
   }, [videoScale]);
 
+  // Close speed menu when clicking outside or pressing Escape
   useEffect(() => {
-    if (!showSpeedPopover) return;
+    if (!showSpeedMenu) return;
 
     const handleClickOutside = (event: MouseEvent) => {
-      const target = event.target as Node;
-      if (speedPopoverRef.current?.contains(target) || speedButtonRef.current?.contains(target)) {
-        return;
+      if (!speedDropdownRef.current?.contains(event.target as Node)) {
+        setShowSpeedMenu(false);
+        speedButtonRef.current?.blur();
       }
-
-      setShowSpeedPopover(false);
-      speedButtonRef.current?.blur();
     };
 
     const handleEscape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
-        setShowSpeedPopover(false);
+        setShowSpeedMenu(false);
         speedButtonRef.current?.blur();
       }
     };
@@ -302,7 +300,29 @@ export default function VideoComponent({ video }: { video: Content }) {
       document.removeEventListener('mousedown', handleClickOutside);
       document.removeEventListener('keydown', handleEscape);
     };
-  }, [showSpeedPopover]);
+  }, [showSpeedMenu]);
+
+  // Close audio track menu when clicking outside or pressing Escape
+  useEffect(() => {
+    if (!showAudioTracks) return;
+
+    const handleClickOutside = (event: MouseEvent) => {
+      if (!audioTracksDropdownRef.current?.contains(event.target as Node)) {
+        setShowAudioTracks(false);
+      }
+    };
+
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setShowAudioTracks(false);
+    };
+
+    document.addEventListener('mousedown', handleClickOutside);
+    document.addEventListener('keydown', handleEscape);
+    return () => {
+      document.removeEventListener('mousedown', handleClickOutside);
+      document.removeEventListener('keydown', handleEscape);
+    };
+  }, [showAudioTracks]);
 
   // Close timeline audio menu when clicking outside
   useEffect(() => {
@@ -382,23 +402,22 @@ export default function VideoComponent({ video }: { video: Content }) {
     });
   };
 
-  // Wheel zoom handler for the video element (use Ctrl/Meta to activate)
+  // Wheel zooms toward the pointer; the focus point is in player container coordinates
   const onVideoWheel = (e: React.WheelEvent) => {
-    if (!(e.ctrlKey || e.metaKey)) return;
-    e.preventDefault();
-    const videoEl = e.currentTarget;
-    const rect = videoEl.getBoundingClientRect();
+    const container = playerContainerRef.current;
+    if (!container || e.deltaY === 0) return;
+    const rect = container.getBoundingClientRect();
     const currentScale = videoScaleRef.current || 1;
-    const localX = (e.clientX - rect.left) / currentScale;
-    const localY = (e.clientY - rect.top) / currentScale;
-    const factor = e.deltaY < 0 ? 1.12 : 0.9;
-
-    applyVideoScale(currentScale * factor, { x: localX, y: localY });
+    // Exponential so trackpads (many small deltas) and wheels (large steps) both feel smooth
+    const factor = Math.exp(-e.deltaY * 0.0015);
+    applyVideoScale(currentScale * factor, { x: e.clientX - rect.left, y: e.clientY - rect.top });
   };
 
   // Container state
   const [containerWidth, setContainerWidth] = useState(0);
   const [isPlaying, setIsPlaying] = useState(true);
+  const resumeAfterScrubRef = useRef(false);
+  const scrubCandidateRef = useRef<number | null>(null);
   const [showNoSegmentsIndicator, setShowNoSegmentsIndicator] = useState(false);
   const [clipOutputMode, setClipOutputMode] = useState<'combined' | 'separate'>(() => {
     const saved = localStorage.getItem('segra-clip-output-mode');
@@ -418,116 +437,31 @@ export default function VideoComponent({ video }: { video: Content }) {
   }, [clipOutputMode]);
   const [playbackRate, setPlaybackRate] = useState(() => {
     const saved = localStorage.getItem('segra-playbackRate');
-    const parsed = saved ? parseFloat(saved) : 1;
-    return Number.isFinite(parsed) ? clampPlaybackRate(parsed) : 1;
+    return saved ? parseFloat(saved) : 1;
   });
   const [controlsVisible, setControlsVisible] = useState(false);
+  // The player controls get out of the way while the webcam is dragged or resized
+  const [webcamDragging, setWebcamDragging] = useState(false);
   const controlsVisibleRef = useRef(false);
   const cursorHiddenRef = useRef(false);
   const controlsHideTimeoutRef = useRef<number | null>(null);
-  const controlsShowTimeoutRef = useRef<number | null>(null);
   const isPointerOverControlsRef = useRef(false);
+  const isMenuOpenRef = useRef(false);
+  // Pointer moved off the controls onto the video, so the user is likely done with them
+  const leftControlsRef = useRef(false);
+  // Pointer has shown intent to use the player since it entered (stopped or reached the right controls)
+  const pointerSettledRef = useRef(false);
+  const settleAnchorRef = useRef<{ x: number; y: number } | null>(null);
+  const settleTimeoutRef = useRef<number | null>(null);
+  const pointerEntryRef = useRef<{ x: number; y: number } | null>(null);
+  const hiddenMouseAnchorRef = useRef<{ x: number; y: number } | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const isFullscreenRef = useRef(false);
-  const fullscreenAudioTransitionRef = useRef(false);
-  const fullscreenWasPlayingRef = useRef(false);
-  const fullscreenTransitionTimeoutRef = useRef<number | null>(null);
-  const nativeAudioStateRef = useRef({
-    filePath: video.filePath,
-    volume,
-    isMuted,
-    playbackRate,
-  });
-  const nativeAudioLastSyncRef = useRef(0);
-  const playIntentRef = useRef(false);
-  const playPromiseRef = useRef<Promise<void> | null>(null);
-  const segmentsRef = useRef(segments);
-
-  useEffect(() => {
-    segmentsRef.current = segments;
-  }, [segments]);
-
-  useLayoutEffect(() => {
-    nativeAudioStateRef.current = {
-      filePath: video.filePath,
-      volume,
-      isMuted,
-      playbackRate,
-    };
-  }, [video.filePath, volume, isMuted, playbackRate]);
-
-  useLayoutEffect(() => {
-    isFullscreenRef.current = isFullscreen;
-  }, [isFullscreen]);
-
-  const syncNativePlaybackAudio = useCallback(
-    (
-      force = false,
-      overrides?: Partial<{
-        playing: boolean;
-        time: number;
-        volume: number;
-        muted: boolean;
-        forceSeek: boolean;
-      }>,
-    ) => {
-      const vid = videoRef.current;
-      if (!vid) return;
-
-      const now = performance.now();
-      if (!force && now - nativeAudioLastSyncRef.current < NATIVE_AUDIO_SYNC_INTERVAL_MS) return;
-      nativeAudioLastSyncRef.current = now;
-
-      const state = nativeAudioStateRef.current;
-      const time = overrides?.time ?? vid.currentTime;
-      const volume = overrides?.volume ?? state.volume;
-      const muted = overrides?.muted ?? state.isMuted;
-
-      if (audioTracks.isMultiTrack) {
-        return;
-      }
-
-      const requestedPlaying = overrides?.playing ?? (!vid.paused && !vid.ended);
-      const playing =
-        fullscreenAudioTransitionRef.current && fullscreenWasPlayingRef.current && !vid.ended
-          ? true
-          : requestedPlaying;
-      sendMessageToBackend('SyncNativePlaybackAudio', {
-        FilePath: state.filePath,
-        Time: time,
-        Playing: playing,
-        Volume: volume,
-        Muted: muted,
-        PlaybackRate: vid.playbackRate || state.playbackRate || 1,
-        ForceSeek: overrides?.forceSeek ?? false,
-      });
-    },
-    [audioTracks.isMultiTrack],
-  );
-
-  useEffect(() => {
-    const filePath = video.filePath;
-    return () => {
-      if (fullscreenTransitionTimeoutRef.current !== null) {
-        window.clearTimeout(fullscreenTransitionTimeoutRef.current);
-        fullscreenTransitionTimeoutRef.current = null;
-      }
-      sendMessageToBackend('SyncNativePlaybackAudio', {
-        FilePath: filePath,
-        Time: videoRef.current?.currentTime ?? 0,
-        Playing: false,
-        Volume: nativeAudioStateRef.current.volume,
-        Muted: true,
-        PlaybackRate: 1,
-        ForceSeek: false,
-      });
-    };
-  }, [video.filePath]);
 
   useEffect(() => {
     controlsVisibleRef.current = controlsVisible;
     if (!controlsVisible) {
-      setShowSpeedPopover(false);
+      leftControlsRef.current = false;
+      setShowSpeedMenu(false);
       setShowAudioTracks(false);
       speedButtonRef.current?.blur();
     }
@@ -537,6 +471,7 @@ export default function VideoComponent({ video }: { video: Content }) {
   const [isDragging, setIsDragging] = useState(false);
   const [isInteracting, setIsInteracting] = useState(false);
   const [hoveredSegmentId, setHoveredSegmentId] = useState<number | null>(null);
+  const segmentHover = useHoverIntent<number>(setHoveredSegmentId);
   const [dragState, setDragState] = useState<{ id: number | null; offset: number }>({
     id: null,
     offset: 0,
@@ -581,6 +516,14 @@ export default function VideoComponent({ video }: { video: Content }) {
     () => segments.reduce((sum, s) => sum + Math.max(0, s.endTime - s.startTime), 0),
     [segments],
   );
+  const segmentsRef = useRef(segments);
+  useEffect(() => {
+    segmentsRef.current = segments;
+  }, [segments]);
+  const videoFileNameRef = useRef(video.fileName);
+  useEffect(() => {
+    videoFileNameRef.current = video.fileName;
+  }, [video.fileName]);
 
   // Track in-flight thumbnail requests to avoid stale overwrites
   const thumbnailReqTokenRef = useRef<Map<number, number>>(new Map());
@@ -624,51 +567,50 @@ export default function VideoComponent({ video }: { video: Content }) {
     const vid = videoRef.current;
     if (!vid) return;
 
-    // WebView2 owns media-element audio sessions, so keep the visual video element silent.
-    // Player volume is applied through Segra's native/audio-context paths, not the media element.
-    vid.muted = true;
+    // Apply saved volume and muted state on load
+    // When multi-track is active, the hook controls muting
+    if (!audioTracks.isMultiTrack) {
+      vid.volume = volume;
+      vid.muted = isMuted;
+    }
     // Apply saved playback rate
     vid.playbackRate = playbackRate;
 
     const onLoadedMetadata = () => {
       setDuration(vid.duration);
       setZoom(1);
-      vid.muted = true;
-      syncNativePlaybackAudio(true, { playing: false, time: vid.currentTime, forceSeek: true });
     };
 
-    const onPlay = () => {
-      vid.muted = true;
-      playIntentRef.current = true;
-      setIsPlaying(true);
-      syncNativePlaybackAudio(true, { playing: true });
-    };
+    const onPlay = () => setIsPlaying(true);
     const onPause = () => {
-      if (fullscreenAudioTransitionRef.current && fullscreenWasPlayingRef.current && !vid.ended) {
-        setIsPlaying(true);
-        syncNativePlaybackAudio(true, { playing: true, time: vid.currentTime });
-        return;
+      if (!resumeAfterScrubRef.current) setIsPlaying(false);
+    };
+    const onVolumeChange = () => {
+      if (vid) {
+        // When multi-track audio is active, the video is muted by the hook
+        if (audioTracks.isMultiTrack) return;
+
+        setVolume(vid.volume);
+        setIsMuted(vid.muted);
+
+        // Save to localStorage when volume changes
+        localStorage.setItem('segra-volume', vid.volume.toString());
+        localStorage.setItem('segra-muted', vid.muted.toString());
       }
-      playIntentRef.current = false;
-      setIsPlaying(false);
-      syncNativePlaybackAudio(true, { playing: false });
     };
-    const onSeeked = () => {
-      syncNativePlaybackAudio(true, { forceSeek: true });
-    };
+
     const onRateChange = () => {
       if (vid) {
         const r = vid.playbackRate || 1;
         setPlaybackRate(r);
         localStorage.setItem('segra-playbackRate', r.toString());
-        syncNativePlaybackAudio(true, { forceSeek: true });
       }
     };
 
     vid.addEventListener('loadedmetadata', onLoadedMetadata);
     vid.addEventListener('play', onPlay);
     vid.addEventListener('pause', onPause);
-    vid.addEventListener('seeked', onSeeked);
+    vid.addEventListener('volumechange', onVolumeChange);
     vid.addEventListener('ratechange', onRateChange);
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -694,31 +636,24 @@ export default function VideoComponent({ video }: { video: Content }) {
         return;
       }
 
+      // Ctrl+Arrow: previous/next bookmark, like YouTube chapters
+      if (e.ctrlKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight') && !isTyping) {
+        e.preventDefault();
+        jumpToAdjacentBookmarkRef.current(e.key === 'ArrowLeft' ? -1 : 1);
+        return;
+      }
+
       // Arrow keys: seek 5s back/forward (allow holding)
       if ((e.key === 'ArrowLeft' || e.code === 'ArrowLeft') && !isTyping) {
         e.preventDefault();
-        showControlsTemporarily();
+        if (isFullscreen) showControlsTemporarily();
         skipTime(-5);
         return;
       }
       if ((e.key === 'ArrowRight' || e.code === 'ArrowRight') && !isTyping) {
         e.preventDefault();
-        showControlsTemporarily();
+        if (isFullscreen) showControlsTemporarily();
         skipTime(5);
-        return;
-      }
-
-      // Comma/period: step one frame backward/forward.
-      if ((e.key === ',' || e.code === 'Comma') && !isTyping) {
-        e.preventDefault();
-        showControlsTemporarily();
-        stepFrame(-1);
-        return;
-      }
-      if ((e.key === '.' || e.code === 'Period') && !isTyping) {
-        e.preventDefault();
-        showControlsTemporarily();
-        stepFrame(1);
         return;
       }
 
@@ -743,7 +678,55 @@ export default function VideoComponent({ video }: { video: Content }) {
         showControlsTemporarily();
         return;
       }
-      if (e.key === 'Escape' && isFullscreenRef.current) {
+
+      // YouTube-style shortcuts
+      if (!isTyping && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        const key = e.key.toLowerCase();
+        const vidEl = videoRef.current;
+
+        if (key === 'k') {
+          if (e.repeat) return;
+          e.preventDefault();
+          handlePlayPause();
+          return;
+        }
+        if (key === 'j' || key === 'l') {
+          e.preventDefault();
+          if (isFullscreen) showControlsTemporarily();
+          skipTime(key === 'j' ? -10 : 10);
+          return;
+        }
+        if ((e.key === ',' || e.key === '.') && vidEl) {
+          e.preventDefault();
+          vidEl.pause();
+          skipTime((e.key === ',' ? -1 : 1) / (settings.frameRate || 60));
+          return;
+        }
+        if (e.key === '<' || e.key === '>') {
+          e.preventDefault();
+          const index = PLAYBACK_SPEEDS.findIndex((s) => s >= playbackRate);
+          const next = index + (e.key === '<' ? -1 : 1);
+          if (next >= 0 && next < PLAYBACK_SPEEDS.length) {
+            setPlaybackRateForPlayer(PLAYBACK_SPEEDS[next]);
+          }
+          showControlsTemporarily();
+          return;
+        }
+        if (/^[0-9]$/.test(e.key) && vidEl && vidEl.duration) {
+          e.preventDefault();
+          skipTime(vidEl.duration * (Number(e.key) / 10) - vidEl.currentTime);
+          if (isFullscreen) showControlsTemporarily();
+          return;
+        }
+        if ((e.key === 'Home' || e.key === 'End') && vidEl && vidEl.duration) {
+          e.preventDefault();
+          skipTime(e.key === 'Home' ? -vidEl.currentTime : vidEl.duration);
+          if (isFullscreen) showControlsTemporarily();
+          return;
+        }
+      }
+
+      if (e.key === 'Escape' && isFullscreen) {
         e.preventDefault();
         exitFullscreen();
       }
@@ -756,11 +739,11 @@ export default function VideoComponent({ video }: { video: Content }) {
       vid.removeEventListener('loadedmetadata', onLoadedMetadata);
       vid.removeEventListener('play', onPlay);
       vid.removeEventListener('pause', onPause);
-      vid.removeEventListener('seeked', onSeeked);
+      vid.removeEventListener('volumechange', onVolumeChange);
       vid.removeEventListener('ratechange', onRateChange);
       window.removeEventListener('keydown', handleKeyDown, keyOptions as any);
     };
-  }, [volume, isMuted, settings.frameRate, audioTracks.isMultiTrack, syncNativePlaybackAudio]);
+  }, [volume, isMuted, isFullscreen, audioTracks.isMultiTrack, playbackRate, settings.frameRate]);
 
   // Per-segment audio override state, kept in refs for the rAF loop below.
   // `segmentsDirtyRef` is separate from the id ref because `null` is already
@@ -776,12 +759,6 @@ export default function VideoComponent({ video }: { video: Content }) {
   useEffect(() => {
     segmentsDirtyRef.current = true;
   }, [segments]);
-
-  useEffect(() => {
-    if (audioTracks.isMultiTrack) {
-      sendMessageToBackend('StopNativeFilePlaybackAudio');
-    }
-  }, [audioTracks.isMultiTrack]);
 
   // Clean up overrides when multi-track is deactivated
   useEffect(() => {
@@ -807,28 +784,21 @@ export default function VideoComponent({ video }: { video: Content }) {
     const vid = videoRef.current;
     if (!vid) return;
     let rafId = 0;
-    let lastUiUpdate = 0;
-    let lastSegmentCheck = -1;
     const tick = () => {
-      const now = performance.now();
-      const t = vid.currentTime;
-
-      // While resizing a segment the video previews the dragged edge; the playhead must not
-      // follow it. Outside a resize, throttle React state updates while keeping audio checks live.
-      if (
-        resizeDirectionRef.current == null &&
-        (now - lastUiUpdate >= UI_TIME_UPDATE_INTERVAL_MS || vid.paused || vid.ended)
-      ) {
-        setCurrentTime(t);
-        lastUiUpdate = now;
+      // While resizing a segment the video previews the dragged edge; the
+      // playhead must not follow it.
+      if (resizeDirectionRef.current == null) {
+        setCurrentTime(vid.currentTime);
       }
 
       // Per-segment audio mute/volume override
       const at = audioTracksRef.current;
-      if (at.isMultiTrack && Math.abs(t - lastSegmentCheck) >= 0.05) {
-        lastSegmentCheck = t;
+      if (at.isMultiTrack) {
+        const t = vid.currentTime;
         const segs = segmentsRef.current;
-        const activeSeg = segs.find((s) => t >= s.startTime && t <= s.endTime);
+        const activeSeg = segs.find(
+          (s) => s.fileName === videoFileNameRef.current && t >= s.startTime && t <= s.endTime,
+        );
         const activeId = activeSeg?.id ?? null;
 
         if (activeId !== activeSegmentIdRef.current || segmentsDirtyRef.current) {
@@ -843,19 +813,16 @@ export default function VideoComponent({ video }: { video: Content }) {
           }
         }
       }
-      syncNativePlaybackAudio(false);
 
       if (!vid.paused && !vid.ended) {
         rafId = requestAnimationFrame(tick);
       }
     };
     const onPlay = () => {
-      lastUiUpdate = 0;
       rafId = requestAnimationFrame(tick);
     };
     const onPause = () => {
       cancelAnimationFrame(rafId);
-      setCurrentTime(vid.currentTime);
     };
     vid.addEventListener('play', onPlay);
     vid.addEventListener('pause', onPause);
@@ -865,7 +832,7 @@ export default function VideoComponent({ video }: { video: Content }) {
       vid.removeEventListener('pause', onPause);
       cancelAnimationFrame(rafId);
     };
-  }, [syncNativePlaybackAudio]);
+  }, []);
 
   // Update container width on window resize
   useEffect(() => {
@@ -905,7 +872,7 @@ export default function VideoComponent({ video }: { video: Content }) {
   const hideCursor = () => {
     cursorHiddenRef.current = true;
     if (playerContainerRef.current) {
-      playerContainerRef.current.style.cursor = 'none';
+      playerContainerRef.current.dataset.cursorHidden = '';
     }
   };
 
@@ -913,7 +880,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     if (!cursorHiddenRef.current) return;
     cursorHiddenRef.current = false;
     if (playerContainerRef.current) {
-      playerContainerRef.current.style.cursor = '';
+      delete playerContainerRef.current.dataset.cursorHidden;
     }
   };
 
@@ -923,38 +890,110 @@ export default function VideoComponent({ video }: { video: Content }) {
       controlsHideTimeoutRef.current = null;
     }
     if (isPointerOverControlsRef.current) return;
-    controlsHideTimeoutRef.current = window.setTimeout(() => {
-      if (!isPointerOverControlsRef.current) {
+    controlsHideTimeoutRef.current = window.setTimeout(
+      () => {
+        controlsHideTimeoutRef.current = null;
+        // Like native players, stay visible while paused
+        if (isPointerOverControlsRef.current || videoRef.current?.paused) return;
         setControlsVisible(false);
         hideCursor();
-      }
-      controlsHideTimeoutRef.current = null;
-    }, 2500);
+      },
+      isMenuOpenRef.current ? 6000 : leftControlsRef.current ? 500 : 1750,
+    );
   };
 
   const showControlsTemporarily = () => {
     showCursor();
+    setControlsVisible(true);
+    scheduleControlsHide();
+  };
 
-    if (controlsVisibleRef.current) {
-      scheduleControlsHide();
+  const clearSettleTimeout = () => {
+    if (settleTimeoutRef.current) {
+      clearTimeout(settleTimeoutRef.current);
+      settleTimeoutRef.current = null;
+    }
+  };
+
+  const settlePointer = () => {
+    clearSettleTimeout();
+    settleAnchorRef.current = null;
+    pointerEntryRef.current = null;
+    pointerSettledRef.current = true;
+    hiddenMouseAnchorRef.current = null;
+    showControlsTemporarily();
+  };
+
+  const handlePlayerMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    // Fullscreen has nothing to pass through to, and the resize fires a spurious mouseleave
+    if (pointerSettledRef.current || isFullscreen) {
+      // Ignore small jitter while the controls are hidden
+      if (!controlsVisibleRef.current) {
+        const anchor = hiddenMouseAnchorRef.current;
+        if (!anchor) {
+          hiddenMouseAnchorRef.current = { x: e.clientX, y: e.clientY };
+          return;
+        }
+        if (Math.hypot(e.clientX - anchor.x, e.clientY - anchor.y) < 10) return;
+      }
+      hiddenMouseAnchorRef.current = null;
+      showControlsTemporarily();
       return;
     }
 
-    if (controlsShowTimeoutRef.current) return;
-    controlsShowTimeoutRef.current = window.setTimeout(() => {
-      controlsShowTimeoutRef.current = null;
-      setControlsVisible(true);
-      scheduleControlsHide();
-    }, 200);
+    // Passing through (e.g. sidebar to timeline) should not reveal the controls
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (e.clientY > rect.bottom - 56 && e.clientX > rect.right - rect.width * 0.4) {
+      settlePointer();
+      return;
+    }
+
+    // Entering low and heading flat to the right means the user is going for the right controls,
+    // a steeper climb is more likely headed for the segment list
+    const entry = pointerEntryRef.current;
+    const lowBand = rect.bottom - rect.height * 0.25;
+    if (!entry) {
+      pointerEntryRef.current = { x: e.clientX, y: e.clientY };
+    } else if (entry.y > lowBand && e.clientY > lowBand) {
+      const dx = e.clientX - entry.x;
+      const dy = e.clientY - entry.y;
+      if (dx > 40 && dy <= 10 && -dy < dx * 0.35) {
+        settlePointer();
+        return;
+      }
+    }
+
+    const anchor = settleAnchorRef.current;
+    if (anchor && Math.hypot(e.clientX - anchor.x, e.clientY - anchor.y) < 6) return;
+    settleAnchorRef.current = { x: e.clientX, y: e.clientY };
+    clearSettleTimeout();
+    settleTimeoutRef.current = window.setTimeout(settlePointer, 150);
+  };
+
+  const handlePlayerMouseLeave = () => {
+    hiddenMouseAnchorRef.current = null;
+    settleAnchorRef.current = null;
+    pointerEntryRef.current = null;
+    isPointerOverControlsRef.current = false;
+    clearSettleTimeout();
+    showCursor();
+    if (controlsHideTimeoutRef.current) clearTimeout(controlsHideTimeoutRef.current);
+    // Short grace so overshooting the edge and coming back does not flicker, longer with a menu open
+    controlsHideTimeoutRef.current = window.setTimeout(
+      () => {
+        controlsHideTimeoutRef.current = null;
+        pointerSettledRef.current = false;
+        setControlsVisible(false);
+      },
+      isMenuOpenRef.current ? 1500 : 250,
+    );
   };
 
   const handleControlsMouseEnter = () => {
     isPointerOverControlsRef.current = true;
-
-    if (controlsShowTimeoutRef.current) {
-      clearTimeout(controlsShowTimeoutRef.current);
-      controlsShowTimeoutRef.current = null;
-    }
+    leftControlsRef.current = false;
+    pointerSettledRef.current = true;
+    clearSettleTimeout();
     if (controlsHideTimeoutRef.current) {
       clearTimeout(controlsHideTimeoutRef.current);
       controlsHideTimeoutRef.current = null;
@@ -966,6 +1005,7 @@ export default function VideoComponent({ video }: { video: Content }) {
 
   const handleControlsMouseLeave = () => {
     isPointerOverControlsRef.current = false;
+    leftControlsRef.current = true;
     showControlsTemporarily();
   };
 
@@ -975,6 +1015,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     if (!container) return;
 
     const handleWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       e.preventDefault();
       if (duration === 0) return;
 
@@ -1069,69 +1110,23 @@ export default function VideoComponent({ video }: { video: Content }) {
   }, [zoom]);
 
   // Video control functions
-  const requestVideoPlay = useCallback(() => {
-    const vid = videoRef.current;
-    if (!vid) return;
-
-    playIntentRef.current = true;
-    if (playPromiseRef.current) return;
-
-    const playPromise = vid.play();
-    playPromiseRef.current = playPromise;
-    playPromise
-      .catch(() => {
-        // Browser/WebView may reject during rapid toggles or fullscreen transitions.
-      })
-      .finally(() => {
-        playPromiseRef.current = null;
-        if (!playIntentRef.current && !vid.paused) {
-          vid.pause();
-        }
-      });
-  }, []);
-
-  const requestVideoPause = useCallback(() => {
-    const vid = videoRef.current;
-    if (!vid) return;
-    playIntentRef.current = false;
-    vid.pause();
-  }, []);
-
   const handlePlayPause = () => {
-    const vid = videoRef.current;
-    if (!vid) return;
-
-    if (vid.paused && !(playPromiseRef.current && playIntentRef.current)) {
-      requestVideoPlay();
-    } else {
-      requestVideoPause();
+    if (videoRef.current) {
+      if (videoRef.current.paused) {
+        videoRef.current.play();
+      } else {
+        videoRef.current.pause();
+      }
     }
   };
 
   const skipTime = (seconds: number) => {
     if (videoRef.current) {
       const newTime = videoRef.current.currentTime + seconds;
-      videoRef.current.currentTime = Math.max(0, Math.min(newTime, videoRef.current.duration));
+      const clamped = Math.max(0, Math.min(newTime, videoRef.current.duration));
+      videoRef.current.currentTime = clamped;
+      setCurrentTime(clamped);
     }
-  };
-
-  const stepFrame = (direction: -1 | 1) => {
-    const vid = videoRef.current;
-    if (!vid) return;
-
-    if (!vid.paused) {
-      vid.pause();
-    }
-
-    const configuredFrameRate = Number(settings.frameRate);
-    const frameRate =
-      Number.isFinite(configuredFrameRate) && configuredFrameRate > 0 ? configuredFrameRate : 60;
-    const frameDuration = 1 / frameRate;
-    const maxTime = Number.isFinite(vid.duration) ? vid.duration : duration;
-    const nextTime = Math.max(0, Math.min(vid.currentTime + direction * frameDuration, maxTime));
-
-    vid.currentTime = nextTime;
-    setCurrentTime(nextTime);
   };
 
   const setPlayerVolume = (vol: number) => {
@@ -1159,21 +1154,19 @@ export default function VideoComponent({ video }: { video: Content }) {
         nextMuted = false;
       }
     } else {
-      el.muted = true;
+      el.volume = target;
       if (target === 0) {
+        el.muted = true;
         setIsMuted(true);
-        nextMuted = true;
-      } else if (isMuted) {
+      } else if (el.muted) {
+        el.muted = false;
         setIsMuted(false);
-        nextMuted = false;
-      } else {
-        nextMuted = false;
       }
+      nextMuted = el.muted;
     }
     setVolume(target);
     localStorage.setItem('segra-volume', target.toString());
     localStorage.setItem('segra-muted', nextMuted.toString());
-    syncNativePlaybackAudio(true, { volume: target, muted: nextMuted });
   };
 
   // Pointer handlers for panning the video when zoomed
@@ -1217,57 +1210,37 @@ export default function VideoComponent({ video }: { video: Content }) {
     handlePlayPause();
   };
 
-  const keepNativeAudioDuringFullscreenTransition = () => {
-    const vid = videoRef.current;
-    const wasPlaying = !!vid && !vid.paused && !vid.ended;
-    fullscreenWasPlayingRef.current = wasPlaying;
-    fullscreenAudioTransitionRef.current = true;
-
-    if (fullscreenTransitionTimeoutRef.current !== null) {
-      window.clearTimeout(fullscreenTransitionTimeoutRef.current);
-      fullscreenTransitionTimeoutRef.current = null;
-    }
-
-    if (wasPlaying) {
-      syncNativePlaybackAudio(true, { playing: true, time: vid.currentTime });
-    }
-
-    fullscreenTransitionTimeoutRef.current = window.setTimeout(() => {
-      fullscreenAudioTransitionRef.current = false;
-      fullscreenTransitionTimeoutRef.current = null;
-      const currentVideo = videoRef.current;
-      if (!currentVideo) return;
-
-      if (fullscreenWasPlayingRef.current && currentVideo.paused && !currentVideo.ended) {
-        currentVideo.play().catch(() => {
-          // If WebView refuses the resume, keep native audio state aligned below.
-        });
-      }
-
-      syncNativePlaybackAudio(true, {
-        playing: fullscreenWasPlayingRef.current || (!currentVideo.paused && !currentVideo.ended),
-        time: currentVideo.currentTime,
-      });
-      fullscreenWasPlayingRef.current = false;
-    }, 1200);
-  };
-
-  // Fullscreen controls: use browser fullscreen for the player and native fullscreen for Photino.
-  const enterFullscreen = async () => {
-    keepNativeAudioDuringFullscreenTransition();
+  // Fullscreen controls: request browser fullscreen and ask backend for OS-level fullscreen
+  const enterFullscreen = () => {
     setIsFullscreen(true);
     sendMessageToBackend('ToggleFullscreen', { enabled: true });
+    pointerSettledRef.current = true;
+    scheduleControlsHide();
   };
 
-  const exitFullscreen = async () => {
-    keepNativeAudioDuringFullscreenTransition();
+  const exitFullscreen = () => {
     setIsFullscreen(false);
     sendMessageToBackend('ToggleFullscreen', { enabled: false });
   };
 
   const toggleFullscreen = () => {
-    void (isFullscreen ? exitFullscreen() : enterFullscreen());
+    if (isFullscreen) exitFullscreen();
+    else enterFullscreen();
   };
+
+  // Hide the cursor whenever the controls hide under it, not only after the hide timer
+  useEffect(() => {
+    if (!controlsVisible && playerContainerRef.current?.matches(':hover')) hideCursor();
+  }, [controlsVisible, isFullscreen]);
+
+  useEffect(() => {
+    if (isPlaying && controlsVisibleRef.current) scheduleControlsHide();
+  }, [isPlaying]);
+
+  useEffect(() => {
+    isMenuOpenRef.current = showSpeedMenu || showAudioTracks;
+    if (controlsVisibleRef.current) scheduleControlsHide();
+  }, [showSpeedMenu, showAudioTracks]);
 
   // Prevent page scrollbars while our overlay is active
   useEffect(() => {
@@ -1288,6 +1261,12 @@ export default function VideoComponent({ video }: { video: Content }) {
     };
   }, [isFullscreen]);
 
+  // Leave OS fullscreen when switching videos while fullscreen
+  useEffect(() => {
+    if (!isFullscreen) return;
+    return () => sendMessageToBackend('ToggleFullscreen', { enabled: false });
+  }, [isFullscreen]);
+
   // Handle clicks on the timeline to seek video
   const handleTimelineClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (isInteracting || !scrollContainerRef.current) return;
@@ -1304,6 +1283,11 @@ export default function VideoComponent({ video }: { video: Content }) {
   // Handle timeline marker drag interactions
   const handleMarkerDragStart = (e: React.MouseEvent<HTMLDivElement>) => {
     e.stopPropagation();
+    const vid = videoRef.current;
+    if (vid && !vid.paused) {
+      resumeAfterScrubRef.current = true;
+      vid.pause();
+    }
     setIsDragging(true);
     setIsInteracting(true);
   };
@@ -1319,7 +1303,21 @@ export default function VideoComponent({ video }: { video: Content }) {
     }
   };
 
+  // Start scrubbing from empty timeline space once the press moves past the threshold
+  const handleScrubCandidateMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    const startX = scrubCandidateRef.current;
+    if (startX === null || Math.abs(e.clientX - startX) <= 3) return;
+    scrubCandidateRef.current = null;
+    handleTimelineClick(e);
+    handleMarkerDragStart(e);
+  };
+
   const handleMarkerDragEnd = () => {
+    scrubCandidateRef.current = null;
+    if (resumeAfterScrubRef.current) {
+      resumeAfterScrubRef.current = false;
+      void videoRef.current?.play();
+    }
     setIsDragging(false);
     setTimeout(() => setIsInteracting(false), 0);
   };
@@ -1398,6 +1396,7 @@ export default function VideoComponent({ video }: { video: Content }) {
     // Use the frame already on screen as an instant thumbnail; the server
     // thumbnail crossfades in once fetched.
     const instantThumbnail = captureCurrentFrame();
+    const previousSegment = [...segments].reverse().find((s) => s.fileName === video.fileName);
 
     const newSegment: Segment = {
       id: Date.now(),
@@ -1412,18 +1411,11 @@ export default function VideoComponent({ video }: { video: Content }) {
       game: video.game,
       title: video.title,
       igdbId: video.igdbId,
-      mutedAudioTracks:
-        segments.length > 0
-          ? segments[segments.length - 1].mutedAudioTracks
-          : audioTracks.isMultiTrack
-            ? [...audioTracks.mutedTracks]
-            : undefined,
-      audioTrackVolumes:
-        segments.length > 0
-          ? segments[segments.length - 1].audioTrackVolumes
-          : audioTracks.isMultiTrack
-            ? { ...audioTracks.volumes }
-            : undefined,
+      mutedAudioTracks: previousSegment
+        ? previousSegment.mutedAudioTracks
+        : audioTracks.isMultiTrack
+          ? [...audioTracks.mutedTracks]
+          : undefined,
     };
     addSegment(newSegment);
     // The instant frame capture is good enough for the initial thumbnail, so
@@ -1589,12 +1581,15 @@ export default function VideoComponent({ video }: { video: Content }) {
       return;
     }
 
+    // A live session's waveform is still being generated; WaveformCreated triggers the fetch
+    if (video.id.startsWith('live-') && waveformVersion === 0) return;
+
     let cancelled = false;
     const peaksUrl = getWaveformPath();
     fetch(peaksUrl)
-      .then((response) => response.json())
+      .then((response) => (response.ok ? response.json() : null))
       .then((peaksData) => {
-        if (cancelled) return;
+        if (cancelled || !peaksData) return;
         const data: number[] = Array.isArray(peaksData?.data) ? peaksData.data : [];
         peaksRef.current = data;
         let maxAbs = 0;
@@ -1616,7 +1611,19 @@ export default function VideoComponent({ video }: { video: Content }) {
       cancelled = true;
       peaksRef.current = null;
     };
-  }, [settings.showAudioWaveformInTimeline, renderWaveformBuffer]);
+  }, [settings.showAudioWaveformInTimeline, renderWaveformBuffer, waveformVersion, video.id]);
+
+  // Session waveforms are generated after the recording finishes, so refetch once this one is ready
+  useEffect(() => {
+    const handleMessage = (event: CustomEvent) => {
+      if (event.detail?.method !== 'WaveformCreated') return;
+      if (event.detail?.content?.id !== video.id || peaksRef.current?.length) return;
+      setWaveformVersion((v) => v + 1);
+    };
+
+    window.addEventListener('websocket-message', handleMessage as EventListener);
+    return () => window.removeEventListener('websocket-message', handleMessage as EventListener);
+  }, [video.id]);
 
   // Re-render waveform buffer when zoom changes
   useEffect(() => {
@@ -1743,7 +1750,9 @@ export default function VideoComponent({ video }: { video: Content }) {
 
   // Get video source URL - use the filePath from metadata
   const getVideoPath = (): string => {
-    return `http://localhost:2222/api/content?input=${encodeURIComponent(video.filePath)}&type=${video.type.toLowerCase()}`;
+    // Each live open serves a different length, so it needs its own URL for the media cache
+    const live = video.id.startsWith('live-') ? `&live=${video.id}` : '';
+    return `http://localhost:2222/api/content?input=${encodeURIComponent(video.filePath)}&type=${video.type.toLowerCase()}${live}`;
   };
 
   // Get audio waveform URL - waveforms are stored in AppData
@@ -1805,6 +1814,31 @@ export default function VideoComponent({ video }: { video: Content }) {
       document.removeEventListener('keydown', onKeyDown);
     };
   }, [copyMenuOpen]);
+
+  const [segmentOptionsOpen, setSegmentOptionsOpen] = useState(false);
+  const segmentOptionsRef = useRef<HTMLDivElement>(null);
+
+  // The dropdown also stays visible via :focus-within, so closing drops focus too
+  const closeSegmentOptions = () => {
+    setSegmentOptionsOpen(false);
+    (document.activeElement as HTMLElement | null)?.blur();
+  };
+
+  useEffect(() => {
+    if (!segmentOptionsOpen) return;
+    const onDocMouseDown = (e: MouseEvent) => {
+      if (!segmentOptionsRef.current?.contains(e.target as Node)) setSegmentOptionsOpen(false);
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') closeSegmentOptions();
+    };
+    document.addEventListener('mousedown', onDocMouseDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onDocMouseDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [segmentOptionsOpen]);
 
   // Last backend progress update plus its estimated speed (% per ms), used to
   // extrapolate between the sparse ffmpeg updates
@@ -1884,21 +1918,14 @@ export default function VideoComponent({ video }: { video: Content }) {
     .filter((mb) => mb > 0 && mb * 1024 < video.fileSizeKb);
 
   const copyButtons = (
-    <div className="join">
+    <div className="join relative z-30">
       <Button
         variant="primary"
         size="sm"
         className="h-10 hover:text-accent join-item"
         onClick={handleCopyFile}
       >
-        <label className={`swap overflow-hidden justify-center ${fileCopied ? 'swap-active' : ''}`}>
-          <div className="swap-off">
-            <Copy className="w-5 h-5" />
-          </div>
-          <div className="swap-on">
-            <Check className="w-5 h-5" />
-          </div>
-        </label>
+        <MorphIcon icon={fileCopied ? Check : Copy} size={20} spring="snappy" />
         <span>Copy</span>
       </Button>
       {copySizeOptions.length > 0 && (
@@ -1909,7 +1936,7 @@ export default function VideoComponent({ video }: { video: Content }) {
           <Button
             variant="primary"
             size="sm"
-            className={`h-10 hover:text-accent join-item border-l-0 px-2 ${compressCopyProgress !== null ? 'pointer-events-none' : ''}`}
+            className={`h-10 hover:text-accent join-item px-2 ${compressCopyProgress !== null ? 'pointer-events-none' : ''}`}
             aria-label="Copy as compressed file"
             aria-expanded={copyMenuOpen}
             onMouseDown={(e) => {
@@ -1959,9 +1986,21 @@ export default function VideoComponent({ video }: { video: Content }) {
     </div>
   );
 
-  const [selectedBookmarkTypes, setSelectedBookmarkTypes] = useState<Set<BookmarkType>>(
-    new Set(Object.values(BookmarkType)),
-  );
+  // Hidden types are stored so new bookmark types show by default
+  const [selectedBookmarkTypes, setSelectedBookmarkTypes] = useState<Set<BookmarkType>>(() => {
+    let hidden: string[] = [];
+    try {
+      hidden = JSON.parse(localStorage.getItem('segra-hidden-bookmark-types') ?? '[]');
+    } catch {
+      // ignore
+    }
+    return new Set(Object.values(BookmarkType).filter((type) => !hidden.includes(type)));
+  });
+
+  useEffect(() => {
+    const hidden = Object.values(BookmarkType).filter((type) => !selectedBookmarkTypes.has(type));
+    localStorage.setItem('segra-hidden-bookmark-types', JSON.stringify(hidden));
+  }, [selectedBookmarkTypes]);
 
   const availableBookmarkTypes = useMemo(() => {
     const order = [
@@ -1977,6 +2016,78 @@ export default function VideoComponent({ video }: { video: Content }) {
   const filteredBookmarks = useMemo(() => {
     return video.bookmarks.filter((bookmark) => selectedBookmarkTypes.has(bookmark.type));
   }, [video.bookmarks, selectedBookmarkTypes]);
+
+  // Same lead-in as highlights, including the per-game override
+  const highlightPaddingBefore = useMemo(() => {
+    const game = settings.games.find(
+      (g) =>
+        (g.igdbId != null && g.igdbId === video.igdbId) ||
+        g.name.toLowerCase() === video.game?.toLowerCase(),
+    );
+    return game?.highlightPaddingOverride?.before ?? settings.highlightPaddingBefore;
+  }, [settings.games, settings.highlightPaddingBefore, video.igdbId, video.game]);
+
+  const bookmarkStartTime = (bookmark: Bookmark) => {
+    const lead = bookmark.type === BookmarkType.Manual ? 10 : highlightPaddingBefore;
+    return Math.max(0, timeStringToSeconds(bookmark.time) - lead);
+  };
+
+  const seekToBookmark = (bookmark: Bookmark) => {
+    const seekTo = bookmarkStartTime(bookmark);
+    setCurrentTime(seekTo);
+    if (videoRef.current) videoRef.current.currentTime = seekTo;
+  };
+
+  // Lets the backend keep a split session's original until the player leaves it
+  useEffect(() => {
+    sendMessageToBackend('VideoViewState', { FilePath: video.filePath, Open: true });
+    return () => sendMessageToBackend('VideoViewState', { FilePath: video.filePath, Open: false });
+  }, [video.filePath]);
+
+  const matchRanges = useMemo(() => {
+    const ranges = (video.matches ?? [])
+      .map((match) => ({
+        match,
+        start: Math.max(0, timeStringToSeconds(match.startTime)),
+        end: Math.min(duration, timeStringToSeconds(match.endTime)),
+      }))
+      .filter((range) => range.end > range.start);
+    // A single match already shows on the video's card
+    return ranges.length > 1 ? ranges : [];
+  }, [video.matches, duration]);
+
+  const seekToTime = (time: number) => {
+    setCurrentTime(time);
+    if (videoRef.current) videoRef.current.currentTime = time;
+  };
+
+  // Kept in a ref so the keyboard handler always sees the current bookmarks and filter
+  const jumpToAdjacentBookmarkRef = useRef<(direction: 1 | -1) => void>(() => {});
+  useLayoutEffect(() => {
+    jumpToAdjacentBookmarkRef.current = (direction) => {
+      const vid = videoRef.current;
+      if (!vid) return;
+      const starts = filteredBookmarks
+        .map((bookmark) => ({ bookmark, start: bookmarkStartTime(bookmark) }))
+        .sort((a, b) => a.start - b.start);
+      // Previous treats the last second after a start as still being at that bookmark
+      const target =
+        direction === 1
+          ? starts.find((s) => s.start > vid.currentTime + 0.25)
+          : [...starts].reverse().find((s) => s.start < vid.currentTime - 1);
+      if (!target) return;
+      seekToBookmark(target.bookmark);
+      if (isFullscreen) showControlsTemporarily();
+    };
+  });
+
+  const seekBarBookmarks = useMemo(() => {
+    if (!isFullscreen || !settings.showBookmarksInFullscreen || duration <= 0) return [];
+    return filteredBookmarks.map((bookmark) => ({
+      bookmark,
+      fraction: Math.min(1, Math.max(0, timeStringToSeconds(bookmark.time) / duration)),
+    }));
+  }, [filteredBookmarks, duration, isFullscreen, settings.showBookmarksInFullscreen]);
 
   const toggleBookmarkType = (type: BookmarkType) => {
     setSelectedBookmarkTypes((prev) => {
@@ -2089,366 +2200,360 @@ export default function VideoComponent({ video }: { video: Content }) {
         audioTracks.setMasterMuted(newMuted);
         setIsMuted(newMuted);
         localStorage.setItem('segra-muted', newMuted.toString());
-        syncNativePlaybackAudio(true, { muted: newMuted });
         return;
       }
 
-      const newMutedState = !isMuted;
-      videoRef.current.muted = true;
+      const newMutedState = !videoRef.current.muted;
+      videoRef.current.muted = newMutedState;
       setIsMuted(newMutedState);
       localStorage.setItem('segra-muted', newMutedState.toString());
-      syncNativePlaybackAudio(true, { muted: newMutedState });
     }
   };
 
   const setPlaybackRateForPlayer = (rate: number) => {
-    const r = clampPlaybackRate(rate);
+    const r = Math.max(0.25, Math.min(4, rate));
     if (videoRef.current) videoRef.current.playbackRate = r;
     setPlaybackRate(r);
     localStorage.setItem('segra-playbackRate', r.toString());
   };
 
-  const playbackRateProgress =
-    ((playbackRate - MIN_PLAYBACK_RATE) / (MAX_PLAYBACK_RATE - MIN_PLAYBACK_RATE)) * 100;
-  const playbackRateTickCount =
-    Math.round((MAX_PLAYBACK_RATE - MIN_PLAYBACK_RATE) / PLAYBACK_RATE_STEP) + 1;
-
   return (
     <DndProvider backend={HTML5Backend}>
       <div className="flex w-full h-full overflow-hidden bg-base-200" ref={containerRef}>
-        <div className="flex flex-col flex-1 w-full h-full p-4 pb-2 overflow-hidden lg:w-3/4">
+        <div className="flex flex-col flex-1 w-full h-full p-4 pb-3 overflow-hidden lg:w-3/4">
           <TopInfoBar video={video} />
-          <div
-            className={`${isFullscreen ? 'fixed inset-0 z-50 w-screen h-screen overflow-hidden bg-black' : 'relative flex-1 min-h-0 overflow-hidden rounded-lg'}`}
-            ref={playerContainerRef}
-            onMouseMove={() => {
-              showControlsTemporarily();
-            }}
-            onMouseLeave={() => {
-              isPointerOverControlsRef.current = false;
-              showCursor();
-              if (controlsShowTimeoutRef.current) {
-                clearTimeout(controlsShowTimeoutRef.current);
-                controlsShowTimeoutRef.current = null;
-              }
-              if (controlsHideTimeoutRef.current) {
-                clearTimeout(controlsHideTimeoutRef.current);
-                controlsHideTimeoutRef.current = null;
-              }
-              controlsHideTimeoutRef.current = window.setTimeout(() => {
-                setControlsVisible(false);
-                controlsHideTimeoutRef.current = null;
-              }, 600);
-            }}
-          >
-            <div className={videoWrapperClassName}>
-              <video
-                autoPlay
-                crossOrigin="anonymous"
-                className="w-full h-full object-contain"
-                src={getVideoPath()}
-                ref={videoRef}
-                onClick={onVideoClick}
-                onDoubleClick={toggleFullscreen}
-                onPointerDown={onVideoPointerDown}
-                onPointerMove={onVideoPointerMove}
-                onPointerUp={onVideoPointerUp}
-                onWheel={onVideoWheel}
-                style={{
-                  backgroundColor: 'black',
-                  objectFit: 'contain' as const,
-                  transform: `translate(${videoTranslate.x}px, ${videoTranslate.y}px) scale(${videoScale})`,
-                  transformOrigin: '0 0',
-                  touchAction: videoScale > 1 ? 'none' : undefined,
-                  cursor: videoScale > 1 && isPanning ? 'grabbing' : undefined,
-                }}
-              />
-            </div>
-
+          <div className="flex justify-center w-full mb-px aspect-video shrink min-h-0">
             <div
-              className={`absolute left-0 right-0 bottom-0 bg-black/70 pb-2 flex flex-col gap-2 transition-transform duration-300 select-none ${isFullscreen ? '' : 'rounded-b-lg'} ${controlsVisible ? 'translate-y-0' : 'translate-y-full pointer-events-none'}`}
-              onMouseEnter={handleControlsMouseEnter}
-              onMouseLeave={handleControlsMouseLeave}
+              className={`${isFullscreen ? 'fixed inset-0 z-50 w-screen h-screen overflow-hidden bg-black' : 'relative h-full max-w-full aspect-video overflow-hidden rounded-lg'}`}
+              ref={playerContainerRef}
+              onMouseMove={handlePlayerMouseMove}
+              onMouseDown={settlePointer}
+              onMouseLeave={handlePlayerMouseLeave}
             >
-              <input
-                type="range"
-                min={0}
-                max={Math.max(0.01, duration)}
-                step={0.01}
-                value={Math.min(currentTime, duration)}
-                onChange={(e) => {
-                  const t = parseFloat(e.target.value);
-                  setCurrentTime(t);
-                  if (videoRef.current) videoRef.current.currentTime = t;
-                }}
-                onPointerUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
-                onMouseUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
-                onTouchEnd={(e) => (e.currentTarget as HTMLInputElement).blur()}
-                className="w-full h-5 -my-2 bg-center bg-no-repeat bg-[length:100%_4px] hover:bg-[length:100%_7px] transition-[background-size] duration-300 appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-0 [&::-webkit-slider-thumb]:h-0 [&::-moz-range-thumb]:w-0 [&::-moz-range-thumb]:h-0 [&::-moz-range-thumb]:border-0"
-                style={{
-                  backgroundImage: `linear-gradient(to right, var(--color-accent) ${(Math.min(currentTime, duration) / Math.max(0.01, duration)) * 100}%, #4b5563 ${(Math.min(currentTime, duration) / Math.max(0.01, duration)) * 100}%)`,
-                }}
-              />
-
-              <div className="flex items-center justify-between px-3">
-                <div className="flex items-center gap-3">
-                  <button
-                    onClick={handlePlayPause}
-                    className="text-white transition-colors cursor-pointer hover:text-accent"
-                    aria-label={isPlaying ? 'Pause' : 'Play'}
-                  >
-                    {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
-                  </button>
-
-                  <div className="flex items-center group">
-                    <button
-                      onClick={toggleMute}
-                      className="text-white transition-colors cursor-pointer hover:text-accent"
-                      aria-label={isMuted ? 'Unmute' : 'Mute'}
-                    >
-                      {isMuted || volume < 0.2 ? (
-                        <VolumeX className="w-5 h-5" />
-                      ) : volume < 0.7 ? (
-                        <Volume1 className="w-5 h-5" />
-                      ) : (
-                        <Volume2 className="w-5 h-5" />
-                      )}
-                    </button>
-                    <input
-                      type="range"
-                      min="0"
-                      max="1"
-                      step="0.02"
-                      value={volume}
-                      onChange={handleVolumeChange}
-                      onPointerUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
-                      onMouseUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
-                      onTouchEnd={(e) => (e.currentTarget as HTMLInputElement).blur()}
-                      className="w-0 ml-0 opacity-0 group-hover:w-20 group-hover:ml-2 group-hover:opacity-100 group-focus-within:w-20 group-focus-within:ml-2 group-focus-within:opacity-100 h-1 rounded-lg appearance-none cursor-pointer transition-all duration-200 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-2 [&::-webkit-slider-thumb]:h-2 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-moz-range-thumb]:w-2 [&::-moz-range-thumb]:h-2 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0"
-                      style={{
-                        backgroundImage: `linear-gradient(to right, var(--color-accent) ${(isMuted ? 0 : volume) * 100}%, #4b5563 ${(isMuted ? 0 : volume) * 100}%)`,
-                      }}
-                    />
-                  </div>
-
-                  <span className="text-xs tabular-nums text-white/90">
-                    {formatTime(currentTime)} / {formatTime(duration)}
-                  </span>
-                </div>
-
-                <div className="flex items-center gap-2">
-                  {audioTracks.isMultiTrack && (
-                    <div className="relative">
-                      <button
-                        onClick={() => setShowAudioTracks(!showAudioTracks)}
-                        className={`flex items-center justify-center p-1 text-white cursor-pointer transition-colors border rounded-md border-base-400 hover:text-accent hover:bg-accent/20 ${showAudioTracks ? 'text-accent bg-accent/20' : ''}`}
-                      >
-                        <Headphones className="w-4 h-4" />
-                      </button>
-                      <div
-                        className={`absolute bottom-full right-0 mb-2 p-2 bg-black/90 rounded-lg border border-base-400 min-w-48 z-50 transition-all duration-300 origin-bottom-right ${showAudioTracks ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 translate-y-2 pointer-events-none'}`}
-                      >
-                        {audioTracks.tracks.map((track) => {
-                          const isMuted = audioTracks.mutedTracks.has(track.index);
-                          const vol = audioTracks.volumes[track.index] ?? 1;
-                          return (
-                            <div
-                              key={track.index}
-                              className="flex items-center justify-between gap-2 py-0.5"
-                            >
-                              <label className="flex items-center gap-2 min-w-0 cursor-pointer">
-                                <input
-                                  type="checkbox"
-                                  checked={!isMuted}
-                                  onChange={() => audioTracks.toggleTrackMute(track.index)}
-                                  className="checkbox checkbox-primary checkbox-xs shrink-0"
-                                />
-                                <AudioTrackIcon
-                                  type={video.audioTrackTypes?.[track.index]}
-                                  className="h-3.5 w-3.5 shrink-0 text-white/60"
-                                />
-                                <span className="text-xs text-white/80 truncate select-none">
-                                  {track.name.replace(' (Default)', '')}
-                                </span>
-                              </label>
-                              <div className="flex items-center gap-2 shrink-0">
-                                <input
-                                  type="range"
-                                  min="0"
-                                  max="1"
-                                  step="0.02"
-                                  value={vol}
-                                  onChange={(e) =>
-                                    audioTracks.setTrackVolume(
-                                      track.index,
-                                      parseFloat(e.target.value),
-                                    )
-                                  }
-                                  className={`w-16 h-1 rounded-lg appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-moz-range-thumb]:border-0 ${
-                                    isMuted
-                                      ? '[&::-webkit-slider-thumb]:w-0 [&::-webkit-slider-thumb]:h-0 [&::-moz-range-thumb]:w-0 [&::-moz-range-thumb]:h-0'
-                                      : '[&::-webkit-slider-thumb]:w-2 [&::-webkit-slider-thumb]:h-2 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-[var(--color-accent)] [&::-moz-range-thumb]:w-2 [&::-moz-range-thumb]:h-2 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-[var(--color-accent)]'
-                                  }`}
-                                  style={{
-                                    backgroundImage: `linear-gradient(to right, var(--color-accent) ${(isMuted ? 0 : vol) * 100}%, #4b5563 ${(isMuted ? 0 : vol) * 100}%)`,
-                                  }}
-                                />
-                                <span className="text-[10px] text-white/50 w-7 text-right tabular-nums">
-                                  {Math.round(vol * 100)}%
-                                </span>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  <button
-                    onClick={() => {
-                      const current = videoScaleRef.current || 1;
-                      applyVideoScale(current - 0.5);
+              <div className={videoWrapperClassName}>
+                <video
+                  autoPlay
+                  crossOrigin="anonymous"
+                  className="w-full h-full object-contain"
+                  src={getVideoPath()}
+                  ref={videoRef}
+                  onError={(e) =>
+                    setVideoUndecodable(
+                      e.currentTarget.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED,
+                    )
+                  }
+                  onLoadedMetadata={(e) => setVideoUndecodable(e.currentTarget.videoWidth === 0)}
+                  onPlay={(e) => videoUndecodable && e.currentTarget.pause()}
+                  onClick={onVideoClick}
+                  onDoubleClick={toggleFullscreen}
+                  onPointerDown={onVideoPointerDown}
+                  onPointerMove={onVideoPointerMove}
+                  onPointerUp={onVideoPointerUp}
+                  onWheel={onVideoWheel}
+                  style={{
+                    backgroundColor: 'black',
+                    objectFit: 'contain' as const,
+                    transform: `translate(${videoTranslate.x}px, ${videoTranslate.y}px) scale(${videoScale})`,
+                    transformOrigin: '0 0',
+                    touchAction: videoScale > 1 ? 'none' : undefined,
+                    cursor: videoScale > 1 ? (isPanning ? 'grabbing' : 'grab') : undefined,
+                  }}
+                />
+                {video.webcam && !videoUndecodable && (
+                  <WebcamOverlay
+                    videoRef={videoRef}
+                    videoId={video.id}
+                    onDraggingChange={setWebcamDragging}
+                    // One global layout for every video, the same one clips use
+                    layer={{
+                      ...video.webcam,
+                      x: settings.webcamX,
+                      y: settings.webcamY,
+                      size: settings.webcamSize,
                     }}
-                    disabled={videoScale <= 1}
-                    className="flex items-center justify-center p-1 text-white cursor-pointer transition-colors border rounded-md border-base-400 hover:text-accent hover:bg-accent/20 disabled:opacity-50 disabled:cursor-not-allowed"
-                    aria-label="Zoom out"
-                  >
-                    <ZoomOut className="w-4 h-4" />
-                  </button>
-                  <button
-                    onClick={() => {
-                      const current = videoScaleRef.current || 1;
-                      applyVideoScale(current + 0.5);
+                    transform={`translate(${videoTranslate.x}px, ${videoTranslate.y}px) scale(${videoScale})`}
+                    scale={videoScale}
+                    onChange={(x, y, size) =>
+                      updateSettings({ webcamX: x, webcamY: y, webcamSize: size })
+                    }
+                  />
+                )}
+                {videoUndecodable && (
+                  <HevcExtensionWarning variant="player" className="absolute inset-0 z-10 p-4" />
+                )}
+              </div>
+
+              <div
+                className={`absolute inset-x-0 bottom-0 isolate flex flex-col px-3 pb-2 select-none transition-opacity duration-200 ${controlsVisible && !webcamDragging ? 'opacity-100' : 'opacity-0 pointer-events-none'}`}
+                onMouseEnter={handleControlsMouseEnter}
+                onMouseLeave={handleControlsMouseLeave}
+              >
+                <div
+                  className={`absolute inset-x-0 bottom-0 h-28 -z-10 pointer-events-none bg-linear-to-t from-black/80 via-black/35 to-transparent ${isFullscreen ? '' : 'rounded-b-lg'}`}
+                />
+                <div className="relative">
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0.01, duration)}
+                    step={0.01}
+                    value={Math.min(currentTime, duration)}
+                    onChange={(e) => {
+                      const t = parseFloat(e.target.value);
+                      setCurrentTime(t);
+                      if (videoRef.current) videoRef.current.currentTime = t;
                     }}
-                    disabled={videoScale >= 4}
-                    className="flex items-center justify-center p-1 text-white cursor-pointer transition-colors border rounded-md border-base-400 hover:text-accent hover:bg-accent/20 disabled:opacity-50 disabled:cursor-not-allowed"
-                    aria-label="Zoom in"
-                  >
-                    <ZoomIn className="w-4 h-4" />
-                  </button>
-                  <div className="relative">
-                    <button
-                      ref={speedButtonRef}
-                      type="button"
-                      onClick={() => setShowSpeedPopover((open) => !open)}
-                      className={`flex h-6 min-w-14 items-center justify-center rounded-md border px-2 text-xs font-semibold tabular-nums text-white transition-colors ${
-                        showSpeedPopover
-                          ? 'border-accent/70 bg-accent/20 text-accent'
-                          : 'border-base-400 bg-black/30 hover:border-accent/60 hover:bg-accent/10'
-                      }`}
-                      aria-label="Playback speed"
-                      aria-haspopup="dialog"
-                      aria-expanded={showSpeedPopover}
-                    >
-                      {formatPlaybackRateLabel(playbackRate)}
-                    </button>
-                    <div
-                      ref={speedPopoverRef}
-                      className={`absolute right-0 bottom-full z-50 mb-2 w-72 rounded-md border border-base-400 bg-black/70 p-3 text-white shadow-xl backdrop-blur-sm transition-all duration-200 ${
-                        showSpeedPopover
-                          ? 'translate-y-0 opacity-100 pointer-events-auto'
-                          : 'translate-y-2 opacity-0 pointer-events-none'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-3">
-                        <span className="text-xs font-medium text-white/70">Playback speed</span>
+                    onPointerUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
+                    onMouseUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
+                    onTouchEnd={(e) => (e.currentTarget as HTMLInputElement).blur()}
+                    className="player-seek relative z-10 w-full h-4 bg-center bg-no-repeat bg-[length:100%_3px] hover:bg-[length:100%_5px] transition-[background-size] duration-150 cursor-pointer"
+                    style={{
+                      backgroundImage: `linear-gradient(to right, var(--color-accent) calc(6px + ${Math.min(currentTime, duration) / Math.max(0.01, duration)} * (100% - 12px)), rgb(255 255 255 / 0.3) 0)`,
+                    }}
+                  />
+                  <AnimatePresence initial={false}>
+                    {seekBarBookmarks.map(({ bookmark, fraction }) => (
+                      <motion.div
+                        key={bookmark.id}
+                        initial={{ opacity: 0, scale: 0.5 }}
+                        animate={{ opacity: 1, scale: 1 }}
+                        exit={{ opacity: 0, scale: 0.5 }}
+                        transition={{ duration: 0.1 }}
+                        className="absolute bottom-[calc(50%+2px)] flex flex-col items-center -translate-x-1/2 pointer-events-none will-change-transform"
+                        style={{ left: `calc(6px + ${fraction} * (100% - 12px))` }}
+                      >
                         <button
                           type="button"
-                          onClick={() => setPlaybackRateForPlayer(1)}
-                          className="rounded-md border border-base-400 bg-black/20 px-2 py-1 text-xs font-semibold text-white transition-colors hover:border-accent/60 hover:bg-accent/20 hover:text-accent"
+                          onClick={() => seekToBookmark(bookmark)}
+                          className="flex items-center justify-center w-[22px] h-[22px] rounded-full bg-[#EFAF2B] text-[#25272e] cursor-pointer pointer-events-auto"
+                          aria-label={`${bookmark.type} at ${bookmark.time}`}
                         >
-                          Reset
+                          {React.createElement(
+                            getIconMapping(video.igdbId)[bookmark.type] || Skull,
+                            {
+                              size: 16,
+                              strokeWidth: 2.5,
+                            },
+                          )}
                         </button>
-                      </div>
-                      <div className="mt-3 px-1">
-                        <input
-                          type="range"
-                          min={MIN_PLAYBACK_RATE}
-                          max={MAX_PLAYBACK_RATE}
-                          step={PLAYBACK_RATE_STEP}
-                          value={playbackRate}
-                          onChange={(e) => setPlaybackRateForPlayer(parseFloat(e.target.value))}
-                          onPointerUp={(e) => e.currentTarget.blur()}
-                          onMouseUp={(e) => e.currentTarget.blur()}
-                          onTouchEnd={(e) => e.currentTarget.blur()}
-                          className="h-2 w-full cursor-pointer appearance-none rounded-full transition-all duration-200 [&::-moz-range-thumb]:h-4 [&::-moz-range-thumb]:w-4 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:border-2 [&::-moz-range-thumb]:border-black [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:shadow-sm [&::-webkit-slider-thumb]:h-4 [&::-webkit-slider-thumb]:w-4 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:border-2 [&::-webkit-slider-thumb]:border-black [&::-webkit-slider-thumb]:bg-white [&::-webkit-slider-thumb]:shadow-sm"
-                          style={{
-                            backgroundImage: `linear-gradient(to right, var(--color-accent) ${playbackRateProgress}%, #4b5563 ${playbackRateProgress}%)`,
-                          }}
-                          aria-label="Playback speed"
+                        <div className="w-[2px] h-[9px] bg-[#EFAF2B]" />
+                      </motion.div>
+                    ))}
+                  </AnimatePresence>
+                </div>
+
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-1">
+                    <button
+                      onClick={handlePlayPause}
+                      className={PLAYER_BUTTON_CLASS}
+                      aria-label={isPlaying ? 'Pause' : 'Play'}
+                    >
+                      {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
+                    </button>
+
+                    <div className="flex items-center group">
+                      <button
+                        onClick={toggleMute}
+                        className={PLAYER_BUTTON_CLASS}
+                        aria-label={isMuted ? 'Unmute' : 'Mute'}
+                      >
+                        <MorphIcon
+                          icon={
+                            isMuted || volume === 0 ? VolumeX : volume < 0.3 ? Volume1 : Volume2
+                          }
+                          size={20}
+                          spring="snappy"
                         />
-                        <div className="mt-2 grid grid-flow-col auto-cols-fr px-1">
-                          {Array.from({ length: playbackRateTickCount }).map((_, index) => {
-                            const value = MIN_PLAYBACK_RATE + index * PLAYBACK_RATE_STEP;
-                            const isWhole = Number.isInteger(value);
-                            const isHalf = value % 0.5 === 0;
+                      </button>
+                      <input
+                        type="range"
+                        min="0"
+                        max="1"
+                        step="0.02"
+                        value={volume}
+                        onChange={handleVolumeChange}
+                        onPointerUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
+                        onMouseUp={(e) => (e.currentTarget as HTMLInputElement).blur()}
+                        onTouchEnd={(e) => (e.currentTarget as HTMLInputElement).blur()}
+                        className="w-0 ml-0 opacity-0 group-hover:w-20 group-hover:ml-2 group-hover:opacity-100 group-focus-within:w-20 group-focus-within:ml-2 group-focus-within:opacity-100 h-1 rounded-lg appearance-none cursor-pointer transition-all duration-200 [&::-webkit-slider-thumb]:appearance-none [&::-webkit-slider-thumb]:w-2 [&::-webkit-slider-thumb]:h-2 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-white [&::-moz-range-thumb]:w-2 [&::-moz-range-thumb]:h-2 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-white [&::-moz-range-thumb]:border-0"
+                        style={{
+                          backgroundImage: `linear-gradient(to right, var(--color-accent) ${(isMuted ? 0 : volume) * 100}%, #4b5563 ${(isMuted ? 0 : volume) * 100}%)`,
+                        }}
+                      />
+                    </div>
+
+                    <span className="ml-2 text-xs tabular-nums text-white/90">
+                      {formatTime(currentTime)} / {formatTime(duration)}
+                    </span>
+                  </div>
+
+                  <div className="relative flex items-center gap-1">
+                    {isFullscreen &&
+                      settings.showBookmarksInFullscreen &&
+                      availableBookmarkTypes.length > 0 && (
+                        <div className="flex items-center pr-1 mr-1 border-r border-white/15">
+                          {availableBookmarkTypes.map((type) => {
+                            const isShown = selectedBookmarkTypes.has(type);
                             return (
-                              <span
-                                key={value}
-                                className={`mx-auto block rounded-full bg-white/35 ${
-                                  isWhole ? 'h-3 w-px' : isHalf ? 'h-2 w-px' : 'h-1.5 w-px'
-                                }`}
-                              />
+                              <button
+                                key={type}
+                                onClick={() => toggleBookmarkType(type)}
+                                className={`flex items-center justify-center p-1.5 rounded-full cursor-pointer transition-colors hover:bg-white/15 ${isShown ? 'text-accent' : 'text-white/40 hover:text-white/70'}`}
+                                aria-label={`${type} bookmarks`}
+                                aria-pressed={isShown}
+                              >
+                                {React.createElement(getIconMapping(video.igdbId)[type] || Skull, {
+                                  className: 'w-5 h-5',
+                                })}
+                              </button>
                             );
                           })}
                         </div>
-                        <div className="relative mt-1 h-4">
-                          {PLAYBACK_RATE_MARKS.map((mark) => {
-                            const markProgress =
-                              ((mark.value - MIN_PLAYBACK_RATE) /
-                                (MAX_PLAYBACK_RATE - MIN_PLAYBACK_RATE)) *
-                              100;
-                            const edgePosition =
-                              markProgress === 0
-                                ? 'translate-x-0 text-left'
-                                : markProgress === 100
-                                  ? '-translate-x-full text-right'
-                                  : '-translate-x-1/2 text-center';
+                      )}
+                    {video.webcam && (
+                      <WebcamToggle
+                        videoId={video.id}
+                        savedHidden={video.webcam.hidden}
+                        className={PLAYER_BUTTON_CLASS}
+                      />
+                    )}
+                    {audioTracks.isMultiTrack && (
+                      <div ref={audioTracksDropdownRef}>
+                        <button
+                          onClick={() => setShowAudioTracks(!showAudioTracks)}
+                          className={`${PLAYER_BUTTON_CLASS} ${showAudioTracks ? 'text-white bg-white/15' : ''}`}
+                          aria-label="Audio tracks"
+                        >
+                          <Headphones className="w-5 h-5" />
+                        </button>
+                        <div
+                          className={`absolute bottom-full right-0 mb-7 z-50 transition-all duration-200 origin-bottom-right ${AUDIO_TRACK_MENU_CLASS} ${showAudioTracks ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 translate-y-2 pointer-events-none'}`}
+                        >
+                          <AudioTrackMixer
+                            tracks={audioTracks.tracks.map((track) => ({
+                              ...track,
+                              type: video.audioTrackTypes?.[track.index],
+                            }))}
+                            mutedTracks={audioTracks.mutedTracks}
+                            volumes={audioTracks.volumes}
+                            onToggleMute={audioTracks.toggleTrackMute}
+                            onVolumeChange={(index, volume, unmute) => {
+                              audioTracks.setTrackVolume(index, volume);
+                              if (unmute) audioTracks.toggleTrackMute(index);
+                            }}
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    <button
+                      onClick={() => {
+                        const current = videoScaleRef.current || 1;
+                        applyVideoScale(current - 0.5);
+                      }}
+                      disabled={videoScale <= 1}
+                      className={PLAYER_BUTTON_CLASS}
+                      aria-label="Zoom out"
+                    >
+                      <ZoomOut className="w-5 h-5" />
+                    </button>
+                    <button
+                      onClick={() => {
+                        const current = videoScaleRef.current || 1;
+                        applyVideoScale(current + 0.5);
+                      }}
+                      disabled={videoScale >= 4}
+                      className={PLAYER_BUTTON_CLASS}
+                      aria-label="Zoom in"
+                    >
+                      <ZoomIn className="w-5 h-5" />
+                    </button>
+                    <div className="relative" ref={speedDropdownRef}>
+                      <button
+                        ref={speedButtonRef}
+                        type="button"
+                        className="flex items-center justify-center w-8 h-8 text-[13px] font-semibold tracking-tight whitespace-nowrap rounded-full text-white/90 cursor-pointer transition-colors hover:text-white hover:bg-white/15"
+                        aria-label="Change playback speed"
+                        aria-haspopup="menu"
+                        aria-expanded={showSpeedMenu}
+                        onClick={() => {
+                          if (showSpeedMenu) {
+                            setShowSpeedMenu(false);
+                            speedButtonRef.current?.blur();
+                          } else {
+                            setShowSpeedMenu(true);
+                          }
+                        }}
+                      >
+                        <span>{formatPlaybackRateLabel(playbackRate)}</span>
+                      </button>
+                      <div
+                        className={`absolute right-0 bottom-full z-50 mb-2 p-1.5 rounded-xl border border-white/10 bg-black/80 backdrop-blur-md shadow-xl transition-all duration-200 ${showSpeedMenu ? 'opacity-100 translate-y-0 pointer-events-auto' : 'opacity-0 translate-y-2 pointer-events-none'}`}
+                      >
+                        <div className="flex flex-col">
+                          <label className="block p-2 text-xs text-white">
+                            Playback speed
+                            <input
+                              type="range"
+                              className="range range-xs w-48"
+                              min={0.25}
+                              max={4}
+                              step={0.25}
+                              value={playbackRate}
+                              onChange={(event) =>
+                                setPlaybackRateForPlayer(Number(event.target.value))
+                              }
+                            />
+                          </label>
+                          {[0.25, 0.5, 1, 1.5, 2, 3, 4].map((speed) => {
+                            const isActive = speed === playbackRate;
                             return (
                               <button
-                                key={mark.value}
-                                type="button"
-                                onClick={() => setPlaybackRateForPlayer(mark.value)}
-                                className={`absolute top-0 text-[10px] font-medium tabular-nums transition-colors hover:text-accent ${edgePosition} ${
-                                  Math.abs(mark.value - playbackRate) < 0.001
-                                    ? 'text-accent'
-                                    : 'text-white/55'
-                                }`}
-                                style={{ left: `${markProgress}%` }}
+                                key={speed}
+                                role="menuitemradio"
+                                aria-checked={isActive}
+                                onClick={() => {
+                                  setPlaybackRateForPlayer(speed);
+                                  setShowSpeedMenu(false);
+                                  speedButtonRef.current?.blur();
+                                }}
+                                className={`flex w-full items-center justify-center px-4 py-1 rounded-lg cursor-pointer text-sm transition-colors ${isActive ? 'text-white font-semibold bg-white/15' : 'text-white/80 hover:text-white hover:bg-white/10'}`}
                               >
-                                {mark.label}
+                                <span>{formatPlaybackRateLabel(speed)}</span>
                               </button>
                             );
                           })}
                         </div>
                       </div>
                     </div>
-                  </div>
 
-                  <button
-                    onClick={toggleFullscreen}
-                    onPointerUp={(e) => e.currentTarget.blur()}
-                    onMouseUp={(e) => e.currentTarget.blur()}
-                    onTouchEnd={(e) => e.currentTarget.blur()}
-                    className="text-white cursor-pointer transition-colors hover:text-accent"
-                    aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
-                  >
-                    {isFullscreen ? (
-                      <Minimize className="w-5 h-5" />
-                    ) : (
-                      <Maximize className="w-5 h-5" />
-                    )}
-                  </button>
+                    <button
+                      onClick={toggleFullscreen}
+                      onPointerUp={(e) => e.currentTarget.blur()}
+                      onMouseUp={(e) => e.currentTarget.blur()}
+                      onTouchEnd={(e) => e.currentTarget.blur()}
+                      className={PLAYER_BUTTON_CLASS}
+                      aria-label={isFullscreen ? 'Exit Fullscreen' : 'Enter Fullscreen'}
+                    >
+                      <MorphIcon
+                        icon={isFullscreen ? Minimize : Maximize}
+                        size={20}
+                        spring="snappy"
+                      />
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
           <div
-            className="relative w-full mt-2 overflow-x-scroll overflow-y-hidden select-none shrink-0 timeline-wrapper"
+            className="relative w-full mt-auto pt-1 overflow-x-scroll overflow-y-hidden select-none shrink-0 timeline-wrapper"
             ref={scrollContainerRef}
             onMouseMove={(e) => {
               handleSegmentDrag(e);
               handleSegmentResize(e);
+              handleScrubCandidateMove(e);
               handleMarkerDrag(e);
             }}
           >
@@ -2476,27 +2581,18 @@ export default function VideoComponent({ video }: { video: Content }) {
                         exit={{ opacity: 0, scale: 0.5 }}
                         transition={{ duration: 0.1 }}
                         className="tooltip absolute bottom-0 transform -translate-x-1/2 cursor-pointer z-10 flex flex-col items-center text-[#25272e]"
-                        data-tip={`${bookmark.type}${bookmark.subtype ? ` - ${bookmark.subtype}` : ''} (${bookmark.time})`}
+                        data-tip={`${bookmark.subtype ? `${bookmark.type} (${bookmark.subtype})` : bookmark.type} at ${formatTime(timeInSeconds)}`}
                         style={{ left: `${leftPos}px` }}
-                        onClick={() => {
-                          const seekTo = Math.max(
-                            0,
-                            timeInSeconds - (bookmark.type == BookmarkType.Manual ? 10 : 5),
-                          );
-                          setCurrentTime(seekTo);
-                          if (videoRef.current) {
-                            videoRef.current.currentTime = seekTo;
-                          }
-                        }}
+                        onClick={() => seekToBookmark(bookmark)}
                         onContextMenu={(e) => {
                           e.preventDefault();
                           handleDeleteBookmark(bookmark.id);
                         }}
                       >
-                        <div className="bg-[#EFAF2B] w-[26px] h-[26px] rounded-full flex items-center justify-center mb-0">
-                          <Icon size={18} strokeWidth={2.5} />
+                        <div className="bg-[#EFAF2B] w-[22px] h-[22px] rounded-full flex items-center justify-center mb-0">
+                          <Icon size={16} strokeWidth={2.5} />
                         </div>
-                        <div className="w-[2px] h-[16px] bg-[#EFAF2B]" />
+                        <div className="w-[2px] h-[12px] bg-[#EFAF2B]" />
                       </motion.div>
                     );
                   })}
@@ -2535,108 +2631,184 @@ export default function VideoComponent({ video }: { video: Content }) {
               })}
             </div>
             <div
-              className="timeline-container bg-base-300 border border-base-400 rounded-lg relative h-[50px] w-full overflow-hidden"
+              className="relative"
               style={{
                 width: `${duration * pixelsPerSecond}px`,
                 minWidth: '100%',
               }}
-              onClick={handleTimelineClick}
             >
-              {settings.showAudioWaveformInTimeline && (
-                <canvas
-                  ref={waveformCanvasRef}
-                  height={49}
-                  className="absolute top-0 pointer-events-none"
-                  style={{
-                    height: '49px',
-                    opacity: 0.6,
-                  }}
-                />
-              )}
-              {sortedSegments.map((seg) => {
-                const left = seg.startTime * pixelsPerSecond;
-                const width = (seg.endTime - seg.startTime) * pixelsPerSecond;
-                const hidden = seg.fileName !== video.fileName;
-                return (
-                  <div
-                    key={seg.id}
-                    className={`absolute top-0 left-0 h-full cursor-move ${hidden ? 'hidden' : ''} transition-colors rounded-r-sm rounded-l-sm shadow-md
-                                                bg-primary/20 border border-primary/20`}
-                    style={{ left: `${left}px`, width: `${width}px` }}
-                    onMouseEnter={() => {
-                      setHoveredSegmentId(seg.id);
-                    }}
-                    onMouseLeave={() => {
-                      setHoveredSegmentId(null);
-                    }}
-                    onMouseDown={(e) => handleSegmentMouseDown(e, seg.id)}
-                    onContextMenu={(e) => {
-                      e.preventDefault();
-                      handleDeleteSegment(seg.id);
-                    }}
-                  >
-                    <div className="absolute left-0 top-0 h-full w-[3px] bg-accent/80 rounded-l-sm pointer-events-none" />
-                    <div className="absolute right-0 top-0 h-full w-[3px] bg-accent/80 rounded-r-sm pointer-events-none" />
-
-                    {audioTracks.isMultiTrack &&
-                      video.audioTrackNames &&
-                      video.audioTrackNames.length > 1 && (
-                        <button
-                          className={`absolute top-[4px] right-[8px] flex items-center justify-center w-4 h-4 rounded z-10 pointer-events-auto cursor-pointer transition-opacity bg-black/45 text-white/70 hover:bg-black/65 ${hoveredSegmentId === seg.id || (timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible) ? 'opacity-100' : 'opacity-0'}`}
-                          onMouseDown={(e) => e.stopPropagation()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            if (timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible) {
-                              setTimelineAudioMenu((prev) =>
-                                prev ? { ...prev, visible: false } : null,
-                              );
-                              return;
-                            }
-                            const rect = e.currentTarget.getBoundingClientRect();
-                            const trackCount = video.audioTrackNames?.length ?? 0;
-                            const estimatedHeight = 16 + trackCount * 24;
-                            const fitsBelow =
-                              rect.bottom + 4 + estimatedHeight <= window.innerHeight;
-                            const top = fitsBelow
-                              ? rect.bottom + 4
-                              : Math.max(8, rect.top - 4 - estimatedHeight);
-                            const next = {
-                              segId: seg.id,
-                              x: rect.left,
-                              y: top,
-                              flipUp: !fitsBelow,
-                              visible: false,
-                            };
-                            setTimelineAudioMenu(next);
-                            requestAnimationFrame(() =>
-                              setTimelineAudioMenu((prev) =>
-                                prev ? { ...prev, visible: true } : null,
-                              ),
-                            );
-                          }}
-                        >
-                          <Headphones className="w-2.5 h-2.5" />
-                        </button>
-                      )}
-
-                    <div
-                      className="absolute top-0 -left-[7px] z-20 w-[14px] h-full bg-transparent cursor-col-resize pointer-events-auto"
-                      onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'start')}
-                      aria-label="Resize segment start"
-                    />
-                    <div
-                      className="absolute top-0 -right-[7px] z-20 w-[14px] h-full bg-transparent cursor-col-resize pointer-events-auto"
-                      onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'end')}
-                      aria-label="Resize segment end"
-                    />
-                  </div>
-                );
-              })}
               <div
-                className="absolute top-0 left-0 z-10 w-1 h-full -translate-x-1/2 rounded-sm shadow cursor-pointer marker bg-accent"
-                style={{ left: `${currentTime * pixelsPerSecond}px` }}
-                onMouseDown={handleMarkerDragStart}
-              />
+                className="timeline-container bg-base-300 border border-base-400 rounded-lg relative h-[50px] w-full overflow-hidden"
+                onClick={handleTimelineClick}
+                onMouseDown={(e) => {
+                  if (e.button !== 0 || e.target !== e.currentTarget) return;
+                  scrubCandidateRef.current = e.clientX;
+                }}
+              >
+                {settings.showAudioWaveformInTimeline && (
+                  <canvas
+                    ref={waveformCanvasRef}
+                    height={49}
+                    className="absolute top-0 pointer-events-none"
+                    style={{
+                      height: '49px',
+                      opacity: 0.6,
+                    }}
+                  />
+                )}
+                {sortedSegments.map((seg) => {
+                  const left = seg.startTime * pixelsPerSecond;
+                  const width = (seg.endTime - seg.startTime) * pixelsPerSecond;
+                  const hidden = seg.fileName !== video.fileName;
+                  const audioMenuOpen =
+                    timelineAudioMenu?.segId === seg.id && timelineAudioMenu.visible;
+                  const customMix = hasCustomAudioMix(seg.mutedAudioTracks, seg.audioTrackVolumes);
+                  return (
+                    <div
+                      key={seg.id}
+                      className={`absolute top-0 left-0 h-full cursor-move ${hidden ? 'hidden' : ''} transition-colors rounded-r-sm rounded-l-sm shadow-md
+                                                bg-primary/20 border border-primary/20`}
+                      style={{ left: `${left}px`, width: `${width}px` }}
+                      onMouseEnter={(e) => segmentHover.enter(seg.id, e)}
+                      onMouseMove={segmentHover.move}
+                      onMouseLeave={segmentHover.leave}
+                      onMouseDown={(e) => {
+                        segmentHover.commit();
+                        handleSegmentMouseDown(e, seg.id);
+                      }}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        handleDeleteSegment(seg.id);
+                      }}
+                    >
+                      <div className="absolute left-0 top-0 h-full w-[3px] bg-accent/80 rounded-l-sm pointer-events-none" />
+                      <div className="absolute right-0 top-0 h-full w-[3px] bg-accent/80 rounded-r-sm pointer-events-none" />
+
+                      {audioTracks.isMultiTrack &&
+                        video.audioTrackNames &&
+                        video.audioTrackNames.length > 1 &&
+                        width >= 36 && (
+                          <button
+                            className={`absolute top-[4px] right-[8px] flex items-center justify-center w-5 h-5 rounded-full z-10 pointer-events-auto cursor-pointer transition-[opacity,color,background-color] bg-black/60 backdrop-blur-sm hover:bg-black/80 ${audioMenuOpen || customMix ? 'text-accent' : 'text-white/80 hover:text-white'} ${hoveredSegmentId === seg.id || audioMenuOpen || customMix ? 'opacity-100' : 'opacity-0'}`}
+                            aria-label="Segment audio"
+                            onMouseDown={(e) => e.stopPropagation()}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              if (
+                                timelineAudioMenu?.segId === seg.id &&
+                                timelineAudioMenu.visible
+                              ) {
+                                setTimelineAudioMenu((prev) =>
+                                  prev ? { ...prev, visible: false } : null,
+                                );
+                                return;
+                              }
+                              const rect = e.currentTarget.getBoundingClientRect();
+                              const trackCount = video.audioTrackNames?.length ?? 0;
+                              const estimatedHeight = 24 + trackCount * 32;
+                              const fitsBelow =
+                                rect.bottom + 4 + estimatedHeight <= window.innerHeight;
+                              const top = fitsBelow
+                                ? rect.bottom + 4
+                                : Math.max(8, rect.top - 4 - estimatedHeight);
+                              const next = {
+                                segId: seg.id,
+                                x: rect.left,
+                                y: top,
+                                flipUp: !fitsBelow,
+                                visible: false,
+                              };
+                              setTimelineAudioMenu(next);
+                              requestAnimationFrame(() =>
+                                setTimelineAudioMenu((prev) =>
+                                  prev ? { ...prev, visible: true } : null,
+                                ),
+                              );
+                            }}
+                          >
+                            <Headphones className="w-3 h-3" />
+                          </button>
+                        )}
+
+                      <div
+                        className="absolute top-0 -left-[7px] z-20 w-[14px] h-full bg-transparent cursor-col-resize pointer-events-auto"
+                        onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'start')}
+                        aria-label="Resize segment start"
+                      />
+                      <div
+                        className="absolute top-0 -right-[7px] z-20 w-[14px] h-full bg-transparent cursor-col-resize pointer-events-auto"
+                        onMouseDown={(e) => handleResizeMouseDown(e, seg.id, 'end')}
+                        aria-label="Resize segment end"
+                      />
+                    </div>
+                  );
+                })}
+                <div
+                  className="absolute top-0 left-0 z-10 w-1 h-full -translate-x-1/2 rounded-sm shadow cursor-pointer marker bg-accent"
+                  style={{ left: `${currentTime * pixelsPerSecond}px` }}
+                  onMouseDown={handleMarkerDragStart}
+                />
+              </div>
+              {/* Drawn over the timeline from its outer edges, so the outlines sit on its border at any display scale */}
+              {bookmarksReady && matchRanges.length > 0 && (
+                <div className="absolute inset-0 pointer-events-none">
+                  {matchRanges.map(({ match, start, end }, index) => {
+                    const width = (end - start) * pixelsPerSecond;
+                    const tone =
+                      match.result === 'Win'
+                        ? 'bg-success/[0.03] border-success/60'
+                        : match.result === 'Loss'
+                          ? 'bg-error/[0.03] border-error/60'
+                          : 'bg-white/[0.02] border-white/25';
+                    const score = formatMatchStat(match);
+                    // Without a result the match is named by its position instead
+                    const lead = match.result
+                      ? score
+                      : [`Match ${index + 1}`, score].filter(Boolean).join(' ');
+                    const matchImage = getMatchImage(video.igdbId, match);
+                    return (
+                      <div
+                        key={`match-${index}`}
+                        className={`absolute top-0 h-full border rounded-md pointer-events-none ${tone}`}
+                        style={{ left: `${start * pixelsPerSecond}px`, width: `${width}px` }}
+                      >
+                        {width >= 40 && (
+                          <MatchTooltip
+                            match={match}
+                            image={matchImage}
+                            className={`absolute top-1 left-1 flex items-center gap-1.5 h-5 max-w-[calc(100%-8px)] ${matchImage ? 'pl-0.5' : 'pl-1.5'} pr-1.5 rounded-sm bg-base-300/85 text-[10px] leading-none text-white/85 cursor-pointer pointer-events-auto hover:text-white`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              seekToTime(start);
+                            }}
+                          >
+                            {matchImage && (
+                              <img
+                                src={matchImage.src}
+                                alt=""
+                                className={`h-4 ${matchImage.square ? 'w-4' : 'w-7'} shrink-0 rounded-[2px] object-cover`}
+                                draggable={false}
+                              />
+                            )}
+                            <span className="truncate">
+                              {match.result && (
+                                <span
+                                  className={`font-semibold ${matchResultTextClass[match.result]}`}
+                                >
+                                  {match.result}
+                                </span>
+                              )}
+                              {lead && (
+                                <span className={match.result ? 'ml-1.5' : undefined}>{lead}</span>
+                              )}
+                            </span>
+                          </MatchTooltip>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           </div>
           {timelineAudioMenu &&
@@ -2645,9 +2817,12 @@ export default function VideoComponent({ video }: { video: Content }) {
               if (!menuSeg || !video.audioTrackNames) return null;
               const mutedTracks = menuSeg.mutedAudioTracks ?? [];
               const trackVolumes = menuSeg.audioTrackVolumes ?? {};
+              const trackIndices = video.audioTrackNames.map((_, i) => i);
+              const closeMenu = () =>
+                setTimelineAudioMenu((prev) => (prev ? { ...prev, visible: false } : null));
               return (
                 <div
-                  className={`fixed p-2 bg-black/90 rounded-lg border border-base-400 min-w-48 z-[200] cursor-default transition-all duration-300 ${
+                  className={`fixed z-[200] cursor-default transition-all duration-300 ${AUDIO_TRACK_MENU_CLASS} ${
                     timelineAudioMenu.visible
                       ? 'opacity-100 translate-y-0 pointer-events-auto'
                       : timelineAudioMenu.flipUp
@@ -2658,128 +2833,102 @@ export default function VideoComponent({ video }: { video: Content }) {
                   onMouseDown={(e) => e.stopPropagation()}
                   onClick={(e) => e.stopPropagation()}
                 >
-                  {video.audioTrackNames.map((name, i) => {
-                    const isMuted = mutedTracks.includes(i);
-                    const vol = trackVolumes[i] ?? 1;
-                    return (
-                      <div key={i} className="flex items-center justify-between gap-2 py-0.5">
-                        <label className="flex items-center gap-2 min-w-0 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={!isMuted}
-                            onChange={() => {
-                              let newMuted: number[];
-                              if (isMuted) {
-                                // Enabling this track
-                                if (i === 0) {
-                                  // Enabling Full Mix: mute all individual tracks
-                                  newMuted = (video.audioTrackNames ?? [])
-                                    .map((_, idx) => idx)
-                                    .filter((idx) => idx !== 0);
-                                } else {
-                                  // Enabling an individual track: mute Full Mix
-                                  newMuted = mutedTracks.filter((t) => t !== i);
-                                  if (!newMuted.includes(0)) newMuted.push(0);
-                                }
-                              } else {
-                                // Muting this track
-                                newMuted = [...mutedTracks, i];
-                              }
-                              updateSegment({ ...menuSeg, mutedAudioTracks: newMuted });
-                            }}
-                            className="checkbox checkbox-primary checkbox-xs shrink-0"
-                          />
-                          <AudioTrackIcon
-                            type={video.audioTrackTypes?.[i]}
-                            className="h-3.5 w-3.5 shrink-0 text-white/60"
-                          />
-                          <span className="text-xs text-white/80 truncate">
-                            {name.replace(' (Default)', '')}
-                          </span>
-                        </label>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <input
-                            type="range"
-                            min="0"
-                            max="1"
-                            step="0.02"
-                            value={vol}
-                            onChange={(e) => {
-                              const newVolumes = {
-                                ...trackVolumes,
-                                [i]: parseFloat(e.target.value),
-                              };
-                              updateSegment({ ...menuSeg, audioTrackVolumes: newVolumes });
-                            }}
-                            className={`w-16 h-1 rounded-lg appearance-none cursor-pointer [&::-webkit-slider-thumb]:appearance-none [&::-moz-range-thumb]:border-0 ${
-                              isMuted
-                                ? '[&::-webkit-slider-thumb]:w-0 [&::-webkit-slider-thumb]:h-0 [&::-moz-range-thumb]:w-0 [&::-moz-range-thumb]:h-0'
-                                : '[&::-webkit-slider-thumb]:w-2 [&::-webkit-slider-thumb]:h-2 [&::-webkit-slider-thumb]:rounded-full [&::-webkit-slider-thumb]:bg-[var(--color-accent)] [&::-moz-range-thumb]:w-2 [&::-moz-range-thumb]:h-2 [&::-moz-range-thumb]:rounded-full [&::-moz-range-thumb]:bg-[var(--color-accent)]'
-                            }`}
-                            style={{
-                              backgroundImage: `linear-gradient(to right, var(--color-accent) ${(isMuted ? 0 : vol) * 100}%, #4b5563 ${(isMuted ? 0 : vol) * 100}%)`,
-                            }}
-                          />
-                          <span className="text-[10px] text-white/50 w-7 text-right tabular-nums">
-                            {Math.round(vol * 100)}%
-                          </span>
-                        </div>
-                      </div>
-                    );
-                  })}
+                  <AudioTrackMixer
+                    tracks={video.audioTrackNames.map((name, i) => ({
+                      index: i,
+                      name,
+                      type: video.audioTrackTypes?.[i],
+                    }))}
+                    mutedTracks={new Set(mutedTracks)}
+                    volumes={trackVolumes}
+                    onToggleMute={(index) =>
+                      updateSegment({
+                        ...menuSeg,
+                        mutedAudioTracks: toggleTrackInMix(mutedTracks, index, trackIndices),
+                      })
+                    }
+                    onVolumeChange={(index, volume, unmute) =>
+                      updateSegment({
+                        ...menuSeg,
+                        audioTrackVolumes: { ...trackVolumes, [index]: volume },
+                        mutedAudioTracks: unmute
+                          ? toggleTrackInMix(mutedTracks, index, trackIndices)
+                          : mutedTracks,
+                      })
+                    }
+                    onClose={timelineAudioMenu.visible ? closeMenu : undefined}
+                  />
                 </div>
               );
             })()}
-          <div className="flex items-center justify-between gap-4 py-1 shrink-0">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 py-1 shrink-0">
             <div className="flex items-center gap-3">
               <div className="flex items-center border rounded-lg join bg-base-300 border-base-400">
+                {hasPlaylist && (
+                  <button
+                    onClick={() => prev && setSelectedVideo(prev)}
+                    disabled={!prev}
+                    className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item active:translate-none! disabled:text-gray-300/50"
+                    aria-label="Previous video"
+                  >
+                    <SkipBack className="w-5 h-5" />
+                  </button>
+                )}
                 <button
                   onClick={() => skipTime(-5)}
-                  className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item"
+                  className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item active:translate-none!"
+                  aria-label="Back 5 seconds"
                 >
                   <RotateCcw className="w-5 h-5" />
                 </button>
                 <button
                   onClick={handlePlayPause}
-                  className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item"
-                  data-tip={isPlaying ? 'Pause' : 'Play'}
+                  className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item active:translate-none!"
+                  aria-label={isPlaying ? 'Pause' : 'Play'}
                 >
                   {isPlaying ? <Pause className="w-5 h-5" /> : <Play className="w-5 h-5" />}
                 </button>
                 <button
                   onClick={() => skipTime(5)}
-                  className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item"
-                  data-tip="Forward 5s"
+                  className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item active:translate-none!"
+                  aria-label="Forward 5 seconds"
                 >
                   <RotateCw className="w-5 h-5" />
                 </button>
+                {hasPlaylist && (
+                  <button
+                    onClick={() => next && setSelectedVideo(next)}
+                    disabled={!next}
+                    className="h-10 text-gray-300 btn btn-sm btn-secondary hover:text-accent join-item active:translate-none! disabled:text-gray-300/50"
+                    aria-label="Next video"
+                  >
+                    <SkipForward className="w-5 h-5" />
+                  </button>
+                )}
               </div>
-              {(video.type === 'Clip' || video.type === 'Highlight') && (
-                <>
-                  {!settings.airplaneMode && (
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      className="h-10 px-5 hover:text-accent"
-                      onClick={handleUpload}
-                      disabled={
-                        uploads[video.fileName + '.mp4']?.status === 'uploading' ||
-                        uploads[video.fileName + '.mp4']?.status === 'processing'
-                      }
-                    >
-                      <Upload className="w-5 h-5" />
-                      <span>Upload</span>
-                    </Button>
+              {(video.type === 'Clip' || video.type === 'Highlight') && !settings.airplaneMode && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="h-10 hover:text-accent"
+                  onClick={handleUpload}
+                  disabled={Object.values(uploads).some(
+                    (upload) =>
+                      upload.fileName === video.fileName + '.mp4' &&
+                      (upload.status === 'uploading' || upload.status === 'processing'),
                   )}
-                  {copyButtons}
-                </>
+                >
+                  <Upload className="w-5 h-5" />
+                  <span>Upload</span>
+                </Button>
               )}
-              {(video.type === 'Session' || video.type === 'Buffer') && (
+              {(video.type === 'Clip' || video.type === 'Highlight') && copyButtons}
+              {showClipTools && (
                 <>
                   <Button
                     variant="primary"
                     size="sm"
-                    className="h-10 gap-1 hover:text-accent"
+                    className="h-10 hover:text-accent"
                     onClick={handleCreateClip}
                   >
                     <Clapperboard className="w-5 h-5" />
@@ -2795,7 +2944,7 @@ export default function VideoComponent({ video }: { video: Content }) {
                   <Button
                     variant="primary"
                     size="sm"
-                    className={`h-10 gap-1 hover:text-accent ${showNoSegmentsIndicator ? 'segment-hint-flash' : ''}`}
+                    className={`h-10 hover:text-accent ${showNoSegmentsIndicator ? 'segment-hint-flash' : ''}`}
                     onClick={handleAddSegment}
                   >
                     <SquarePlus className="w-5 h-5" />
@@ -2806,7 +2955,7 @@ export default function VideoComponent({ video }: { video: Content }) {
               {video.type === 'Buffer' && copyButtons}
             </div>
 
-            <div className="flex items-center gap-3">
+            <div className="flex items-center gap-3 ml-auto">
               {(video.type === 'Session' || video.type === 'Buffer') && (
                 <>
                   {availableBookmarkTypes.length > 0 && (
@@ -2815,7 +2964,9 @@ export default function VideoComponent({ video }: { video: Content }) {
                         <button
                           key={type}
                           onClick={() => toggleBookmarkType(type)}
-                          className={`btn btn-sm btn-secondary border-none transition-colors join-item px-2 ${selectedBookmarkTypes.has(type) ? 'text-accent' : 'text-gray-300'}`}
+                          className={`btn btn-sm h-full btn-secondary border-none transition-colors join-item px-2 ${selectedBookmarkTypes.has(type) ? 'text-accent' : 'text-gray-300'}`}
+                          aria-label={`${type} bookmarks`}
+                          aria-pressed={selectedBookmarkTypes.has(type)}
                         >
                           {React.createElement(getIconMapping(video.igdbId)[type] || Skull, {
                             className: 'w-5 h-5',
@@ -2840,17 +2991,17 @@ export default function VideoComponent({ video }: { video: Content }) {
               <div className="flex items-center h-10 gap-1 px-0 border rounded-lg bg-base-300 border-base-400">
                 <button
                   onClick={() => handleZoomChange(false)}
-                  className="btn btn-sm btn-secondary disabled:opacity-100 disabled:bg-base-300"
+                  className="btn btn-sm h-full btn-secondary disabled:opacity-100 disabled:bg-base-300"
                   disabled={zoom <= 1}
                 >
                   <Minus className="w-4 h-4" />
                 </button>
-                <span className="text-sm font-medium text-center text-gray-300">
+                <span className="w-9 shrink-0 text-sm font-medium text-center tabular-nums text-gray-300">
                   {zoom < 10 ? zoom.toFixed(1) : Math.round(zoom)}x
                 </span>
                 <button
                   onClick={() => handleZoomChange(true)}
-                  className="btn btn-sm btn-secondary"
+                  className="btn btn-sm h-full btn-secondary"
                   disabled={zoom >= 1000}
                 >
                   <Plus className="w-4 h-4" />
@@ -2859,9 +3010,10 @@ export default function VideoComponent({ video }: { video: Content }) {
             </div>
           </div>
         </div>
-        {(video.type === 'Session' || video.type === 'Buffer') && (
-          <div className="flex flex-col h-full pt-4 pl-4 pr-1 border-l bg-base-300 text-neutral-content w-52 2xl:w-70.25 border-base-400">
-            <div className="flex-1 p-1 overflow-y-scroll">
+        {/* Segments only matter where clips can be made */}
+        {showClipTools && (
+          <div className="flex flex-col h-full border-l bg-base-300 text-neutral-content w-52 2xl:w-70.25 border-base-400">
+            <div className="flex-1 pt-4 pl-4 pr-0.5 overflow-y-scroll">
               {segments.map((seg, index) => (
                 <SegmentCard
                   key={seg.id}
@@ -2870,21 +3022,12 @@ export default function VideoComponent({ video }: { video: Content }) {
                   moveCard={moveCard}
                   formatTime={formatTime}
                   isHovered={hoveredSegmentId === seg.id}
-                  setHoveredSegmentId={setHoveredSegmentId}
+                  segmentHover={segmentHover}
                   removeSegment={removeSegment}
                   audioTrackNames={video.audioTrackNames}
                   audioTrackTypes={video.audioTrackTypes}
-                  onMutedAudioTracksChange={(id, mutedTracks) =>
-                    updateSegment({
-                      ...segments.find((s) => s.id === id)!,
-                      mutedAudioTracks: mutedTracks,
-                    })
-                  }
-                  onAudioTrackVolumesChange={(id, volumes) =>
-                    updateSegment({
-                      ...segments.find((s) => s.id === id)!,
-                      audioTrackVolumes: volumes,
-                    })
+                  onAudioMixChange={(id, mix) =>
+                    updateSegment({ ...segments.find((s) => s.id === id)!, ...mix })
                   }
                 />
               ))}
@@ -2899,55 +3042,70 @@ export default function VideoComponent({ video }: { video: Content }) {
                 </div>
               )}
             </div>
-            <div className="flex items-center justify-between my-3 mr-3">
-              <label className="flex items-center cursor-pointer">
-                <input
-                  type="checkbox"
-                  name="clipClearSegmentsAfterCreatingClip"
-                  checked={settings.clipClearSegmentsAfterCreatingClip}
-                  onChange={(e) =>
-                    updateSettings({ clipClearSegmentsAfterCreatingClip: e.target.checked })
-                  }
-                  className="checkbox checkbox-sm checkbox-accent"
-                />
-                <span className="ml-2 text-sm">Auto-Clear Segments</span>
-              </label>
-            </div>
-            <div className="join flex mb-3 mr-3">
-              <button
-                type="button"
-                className={`btn btn-secondary join-item flex-1 h-9 min-h-9 text-xs font-semibold border-base-400 hover:border-base-400 hover:text-primary ${
-                  clipOutputMode === 'combined'
-                    ? 'bg-base-300 hover:bg-base-300 text-primary'
-                    : 'bg-base-200 hover:bg-base-200 text-gray-300'
-                }`}
-                onClick={() => setClipOutputMode('combined')}
-              >
-                Combined
-              </button>
-              <button
-                type="button"
-                className={`btn btn-secondary join-item flex-1 h-9 min-h-9 text-xs font-semibold border-base-400 hover:border-base-400 hover:text-primary ${
-                  clipOutputMode === 'separate'
-                    ? 'bg-base-300 hover:bg-base-300 text-primary'
-                    : 'bg-base-200 hover:bg-base-200 text-gray-300'
-                }`}
-                onClick={() => setClipOutputMode('separate')}
-              >
-                Separate
-              </button>
-            </div>
-            <div className="flex items-center h-10 gap-0 px-0 mb-3 mr-3 rounded-lg bg-base-300 tooltip">
+            <div className="relative flex items-center gap-2 px-4 pt-2 pb-4">
               <Button
                 variant="primary"
                 size="sm"
-                className="w-full h-10 py-0 hover:text-accent"
+                className="flex-1 h-10 py-0 hover:text-accent transition-[color,background-color,border-color,opacity] duration-300"
                 onClick={handleClearSegments}
                 disabled={segments.length === 0}
               >
                 <Trash2 className="w-4 h-4" />
                 <span>Clear</span>
               </Button>
+              <div
+                ref={segmentOptionsRef}
+                className={`dropdown dropdown-top dropdown-end static! ${segmentOptionsOpen ? 'dropdown-open' : ''}`}
+              >
+                <Button
+                  variant="primary"
+                  size="sm"
+                  className="h-10 px-2.5 hover:text-accent"
+                  aria-label="Segment options"
+                  aria-expanded={segmentOptionsOpen}
+                  onMouseDown={(e) => {
+                    e.preventDefault();
+                    if (segmentOptionsOpen) closeSegmentOptions();
+                    else setSegmentOptionsOpen(true);
+                  }}
+                >
+                  <Settings className="w-4 h-4" />
+                </Button>
+                <ul
+                  tabIndex={0}
+                  className="dropdown-content menu bg-base-300 border border-base-400 rounded-lg z-[100] left-4! p-1.5 mb-2 shadow"
+                >
+                  <li>
+                    <label className="flex items-center gap-2 px-2! text-sm text-gray-300 hover:bg-transparent! active:bg-transparent!">
+                      <input
+                        type="checkbox"
+                        name="clipClearSegmentsAfterCreatingClip"
+                        checked={settings.clipClearSegmentsAfterCreatingClip}
+                        onChange={(e) =>
+                          updateSettings({ clipClearSegmentsAfterCreatingClip: e.target.checked })
+                        }
+                        className="checkbox checkbox-sm checkbox-accent"
+                      />
+                      Clear segments after clipping
+                    </label>
+                  </li>
+                  <li className="menu-title px-2 pt-2 pb-1 text-xs">Clip output</li>
+                  {(['combined', 'separate'] as const).map((mode) => (
+                    <li key={mode}>
+                      <label className="flex items-center gap-2 px-2! text-sm text-gray-300 hover:bg-transparent! active:bg-transparent!">
+                        <input
+                          type="radio"
+                          name="clipOutputMode"
+                          checked={clipOutputMode === mode}
+                          onChange={() => setClipOutputMode(mode)}
+                          className="radio radio-sm radio-accent"
+                        />
+                        {mode === 'combined' ? 'Combined' : 'Separate'}
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+              </div>
             </div>
           </div>
         )}

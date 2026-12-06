@@ -1,6 +1,6 @@
 using System.Diagnostics;
+using Serilog;
 using NAudio.Wave;
-using NAudio.CoreAudioApi;
 using NAudio.Wave.SampleProviders;
 using Segra.Backend.App;
 using Segra.Backend.Core.Models;
@@ -12,12 +12,13 @@ namespace Segra.Backend.Platform.Windows
 {
     internal sealed class WindowsTrayIcon : ITrayIcon
     {
-        public void Initialize(Action onOpen, Action onResetWindowSize, Action onExit, Func<bool> isWindowOpen)
+        public void Initialize(TrayActions actions)
         {
             var trayThread = new Thread(() =>
             {
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
+                WindowsTrayMenu.EnableDarkMode();
 
                 using var icon = new NotifyIcon
                 {
@@ -26,19 +27,46 @@ namespace Segra.Backend.Platform.Windows
                     Visible = true
                 };
 
-                var menu = new ContextMenuStrip();
-                var openItem = new ToolStripMenuItem("Open", null, (s, e) => onOpen());
-                menu.Items.Add(openItem);
-                menu.Items.Add("Reset window size", null, (s, e) => onResetWindowSize());
-                menu.Items.Add(new ToolStripSeparator());
-                menu.Items.Add("Quit", null, (s, e) => onExit());
-                menu.Opening += (s, e) => openItem.Visible = !isWindowOpen();
-                icon.ContextMenuStrip = menu;
+                // Owns the native tray menu
+                var menuOwner = new NativeWindow();
+                menuOwner.CreateHandle(new CreateParams());
+
+                icon.MouseUp += (s, e) =>
+                {
+                    if (e.Button != MouseButtons.Right)
+                        return;
+
+                    switch (WindowsTrayMenu.Show(menuOwner.Handle, Properties.Resources.icon, actions))
+                    {
+                        case WindowsTrayMenu.Open:
+                            actions.Open();
+                            break;
+                        case WindowsTrayMenu.StartRecording:
+                            actions.StartRecording();
+                            break;
+                        case WindowsTrayMenu.StopRecording:
+                            actions.StopRecording();
+                            break;
+                        case WindowsTrayMenu.SaveReplay:
+                            actions.SaveReplay();
+                            break;
+                        case WindowsTrayMenu.ToggleAutoRecordGames:
+                            actions.ToggleAutoRecordGames();
+                            break;
+                        case WindowsTrayMenu.ResetWindowSize:
+                            actions.ResetWindowSize();
+                            break;
+                        case WindowsTrayMenu.Quit:
+                            icon.Visible = false;
+                            actions.Exit();
+                            break;
+                    }
+                };
 
                 icon.MouseDoubleClick += (s, e) =>
                 {
                     if (e.Button == MouseButtons.Left)
-                        onOpen();
+                        actions.Open();
                 };
 
                 NotifyIconService.Initialize(icon);
@@ -69,7 +97,6 @@ namespace Segra.Backend.Platform.Windows
     {
         public List<AudioDevice> GetInputDevices() => AudioDeviceService.GetInputDevices();
         public List<AudioDevice> GetOutputDevices() => AudioDeviceService.GetOutputDevices();
-        public List<AudioDevice> GetProcessAudioSources() => AudioDeviceService.GetProcessAudioSources();
         public IPlatformWatcher CreateWatcher() => new WindowsAudioWatcher();
     }
 
@@ -165,8 +192,15 @@ namespace Segra.Backend.Platform.Windows
         {
             var thread = new Thread(() =>
             {
-                var files = new System.Collections.Specialized.StringCollection { filePath };
-                Clipboard.SetFileDropList(files);
+                try
+                {
+                    var files = new System.Collections.Specialized.StringCollection { filePath };
+                    Clipboard.SetFileDropList(files);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Failed to copy file to clipboard");
+                }
             });
             thread.SetApartmentState(ApartmentState.STA);
             thread.Start();
@@ -203,12 +237,104 @@ namespace Segra.Backend.Platform.Windows
             var sampleProvider = audioReader.ToSampleProvider();
             var volumeProvider = new VolumeSampleProvider(sampleProvider) { Volume = volume };
 
-            using var waveOut = new WasapiOut(AudioClientShareMode.Shared, 100);
-            waveOut.Init(volumeProvider);
+            using var waveOut = new WasapiPlayerBuilder().WithSharedMode().WithLatency(100).Build();
+            waveOut.Init(volumeProvider.ToWaveProvider());
             waveOut.Play();
 
             while (waveOut.PlaybackState == PlaybackState.Playing)
                 Thread.Sleep(10);
+        }
+    }
+
+    /// <summary>
+    /// Streams IEEE float32 PCM to the default render endpoint through NAudio from inside the
+    /// Segra process. Unlike webview-rendered audio (which lives in msedgewebview2.exe), the
+    /// resulting WASAPI session belongs to Segra.exe so Discord/OBS "application audio" capture
+    /// of the Segra window includes it.
+    /// </summary>
+    internal sealed class WindowsAudioStreamPlayer : IAudioStreamPlayer
+    {
+        private readonly object gate = new();
+        private WasapiPlayer? waveOut;
+        private BufferedWaveProvider? provider;
+
+        public void Start(int sampleRate, int channels)
+        {
+            lock (gate)
+            {
+                FlushLocked();
+
+                if (sampleRate <= 0 || channels <= 0)
+                    return;
+
+                provider = new BufferedWaveProvider(
+                    WaveFormat.CreateIeeeFloatWaveFormat(sampleRate, channels), TimeSpan.FromSeconds(1))
+                {
+                    DiscardOnBufferOverflow = true
+                };
+
+                // Silence cushion so jittery PCM delivery doesn't underrun (crackle) right after a restart.
+                var cushion = new byte[sampleRate / 20 * provider.WaveFormat.BlockAlign];
+                provider.AddSamples(cushion, 0, cushion.Length);
+
+                waveOut = new WasapiPlayerBuilder().WithSharedMode().WithLatency(40).Build();
+                try
+                {
+                    waveOut.Init(provider);
+                    waveOut.Play();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Failed to start native audio stream: {ex.Message}");
+                    FlushLocked();
+                }
+            }
+        }
+
+        public void Write(byte[] pcmData)
+        {
+            if (pcmData.Length == 0)
+                return;
+            lock (gate)
+            {
+                if (provider == null || waveOut == null)
+                    return;
+                try
+                {
+                    provider.AddSamples(pcmData, 0, pcmData.Length);
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Failed to queue PCM samples");
+                }
+            }
+        }
+
+        public void Flush()
+        {
+            lock (gate)
+            {
+                FlushLocked();
+            }
+        }
+
+        private void FlushLocked()
+        {
+            if (waveOut != null)
+            {
+                try
+                {
+                    if (waveOut.PlaybackState == PlaybackState.Playing)
+                        waveOut.Stop();
+                    waveOut.Dispose();
+                }
+                catch
+                {
+                    // best effort shutdown
+                }
+                waveOut = null;
+            }
+            provider = null;
         }
     }
 }

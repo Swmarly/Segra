@@ -12,14 +12,18 @@ using System.Text.Json.Serialization;
 #if WINDOWS
 using Segra.Backend.Windows.GameMode;
 #endif
+using System.Reflection;
 
 namespace Segra.Backend.Core
 {
     internal static class SettingsService
     {
         public static readonly string SettingsFilePath = PathUtils.Normalize(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Segra", "settings.json"));
+        private static readonly string BackupFilePath = SettingsFilePath + ".bak";
+        private static readonly object _saveLock = new();
+        private static string? _lastSavedJson;
 
-        public static void SaveSettings(bool force = false)
+        public static void SaveSettings(bool force = false, bool suppressLog = false)
         {
             if (!force && !Program.hasLoadedInitialSettings)
             {
@@ -37,29 +41,119 @@ namespace Segra.Backend.Core
 
                 var json = JsonSerializer.Serialize(Settings.Instance, new JsonSerializerOptions
                 {
-                    WriteIndented = true
+                    WriteIndented = true,
+                    TypeInfoResolver = SettingsJsonContext.Resolver
                 });
 
-                File.WriteAllText(SettingsFilePath, json);
-                Log.Information($"Settings saved to {SettingsFilePath}");
+                bool unchanged;
+                lock (_saveLock)
+                {
+                    unchanged = json == _lastSavedJson;
+                    if (!unchanged)
+                    {
+                        string tempPath = SettingsFilePath + ".tmp";
+                        using (var stream = new FileStream(tempPath, FileMode.Create, FileAccess.Write, FileShare.None))
+                        using (var writer = new StreamWriter(stream))
+                        {
+                            writer.Write(json);
+                            writer.Flush();
+                            stream.Flush(true);
+                        }
+
+                        bool replaced = false;
+                        if (File.Exists(SettingsFilePath))
+                        {
+                            try
+                            {
+                                File.Replace(tempPath, SettingsFilePath, BackupFilePath);
+                                replaced = true;
+                            }
+                            catch (Exception ex)
+                            {
+                                Log.Warning($"Could not keep a settings backup: {ex.Message}");
+                            }
+                        }
+                        if (!replaced)
+                            File.Move(tempPath, SettingsFilePath, true);
+                        _lastSavedJson = json;
+                    }
+                }
+
+                if (!unchanged && !suppressLog)
+                {
+                    Log.Information($"Settings saved to {SettingsFilePath}");
+                }
             }
             catch (Exception ex)
             {
                 Log.Error($"Failed to save settings: {ex.Message}");
             }
+
+            // Every settings change is saved through here, so the always-on buffer picks up new values
+            OBSService.SyncAlwaysOnBuffer();
+        }
+
+        // Matches the JSON key by [JsonPropertyName] so renaming a C# property can't orphan a saved setting
+        private static PropertyInfo? FindSettingsProperty(string jsonName)
+        {
+            var properties = typeof(Settings).GetProperties(BindingFlags.Public | BindingFlags.Instance);
+            return properties.FirstOrDefault(p => p.GetCustomAttribute<JsonPropertyNameAttribute>()?.Name == jsonName)
+                ?? properties.FirstOrDefault(p => p.Name == char.ToUpperInvariant(jsonName[0]) + jsonName.Substring(1));
         }
 
         public static bool LoadSettings()
         {
+            if (File.Exists(SettingsFilePath))
+            {
+                if (TryLoadSettingsFile(SettingsFilePath))
+                    return true;
+
+                try
+                {
+                    File.Move(SettingsFilePath, SettingsFilePath + ".corrupt", true);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Could not move the unreadable settings file aside: {ex.Message}");
+                }
+            }
+
+            if (!File.Exists(BackupFilePath))
+            {
+                Log.Information($"Settings file not found at {SettingsFilePath}. Using default settings.");
+                return false;
+            }
+
+            if (!TryLoadSettingsFile(BackupFilePath))
+                return false;
+
+            Log.Warning($"Settings restored from {BackupFilePath}");
+            _lastSavedJson = null;
+            return true;
+        }
+
+        // A lock (antivirus, a profile still syncing) must not get a good file set aside as corrupt
+        private static string ReadAllTextWithRetry(string path)
+        {
+            for (int attempt = 1; ; attempt++)
+            {
+                try
+                {
+                    return File.ReadAllText(path);
+                }
+                catch (IOException) when (attempt < 5)
+                {
+                    Thread.Sleep(200);
+                }
+            }
+        }
+
+        private static bool TryLoadSettingsFile(string path)
+        {
             try
             {
-                if (!File.Exists(SettingsFilePath))
-                {
-                    Log.Information($"Settings file not found at {SettingsFilePath}. Using default settings.");
-                    return false;
-                }
-
-                var json = File.ReadAllText(SettingsFilePath);
+                var json = ReadAllTextWithRetry(path);
+                _lastSavedJson = json;
 
                 var options = new JsonSerializerOptions
                 {
@@ -67,12 +161,13 @@ namespace Segra.Backend.Core
                     Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase) },
                     ReadCommentHandling = JsonCommentHandling.Skip,
                     AllowTrailingCommas = true,
-                    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+                    DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+                    TypeInfoResolver = SettingsJsonContext.Resolver
                 };
 
                 Settings.Instance.BeginBulkUpdate();
 
-                using (JsonDocument document = JsonDocument.Parse(json))
+                using (JsonDocument document = JsonDocument.Parse(json, new JsonDocumentOptions { CommentHandling = JsonCommentHandling.Skip, AllowTrailingCommas = true }))
                 {
                     JsonElement root = document.RootElement;
 
@@ -82,10 +177,7 @@ namespace Segra.Backend.Core
                         {
                             if (property.Value.ValueKind == JsonValueKind.Array)
                             {
-                                var propertyName = char.ToUpperInvariant(property.Name[0]) + property.Name.Substring(1);
-                                var targetProperty = typeof(Settings).GetProperty(
-                                    propertyName,
-                                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                                var targetProperty = FindSettingsProperty(property.Name);
 
                                 if (targetProperty != null && targetProperty.CanWrite)
                                 {
@@ -127,10 +219,7 @@ namespace Segra.Backend.Core
                             }
                             else
                             {
-                                var propertyName = char.ToUpperInvariant(property.Name[0]) + property.Name.Substring(1);
-                                var targetProperty = typeof(Settings).GetProperty(
-                                    propertyName,
-                                    System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance);
+                                var targetProperty = FindSettingsProperty(property.Name);
 
                                 if (targetProperty != null && targetProperty.CanWrite)
                                 {
@@ -154,21 +243,24 @@ namespace Segra.Backend.Core
                             Log.Warning($"Error processing property {property.Name}: {propEx.Message}");
                         }
                     }
+
+                    // Settings written by a version without Discord Rich Presence: ask once after the update
+                    if (!root.TryGetProperty("discordRichPresence", out _))
+                        Settings.Instance.DiscordRichPresencePromptPending = true;
                 }
 
                 Settings.Instance.RunOnStartup = PlatformServices.Startup.GetStartupStatus();
-                AppState.Instance.GpuVendor = GeneralUtils.DetectGpuVendor();
 
-                Log.Information("Settings loaded from {0}", SettingsFilePath);
+                Log.Information("Settings loaded from {0}", path);
 
-                // The file has been read, so forcing this save is safe even though
-                // Program.Main hasn't set hasLoadedInitialSettings yet.
-                Settings.Instance.EndBulkUpdateAndSaveSettings(force: true);
+                // Program.Main saves once the app state is initialized
+                Settings.Instance._isBulkUpdating = false;
                 return true;
             }
             catch (Exception ex)
             {
-                Log.Error($"Failed to load settings: {ex.Message}");
+                Log.Error($"Failed to load settings from {path}: {ex.Message}");
+                Settings.Instance._isBulkUpdating = false;
                 return false;
             }
         }
@@ -318,6 +410,42 @@ namespace Segra.Backend.Core
                 hasChanges = true;
             }
 
+            if (settings.ShowBookmarksInFullscreen != updatedSettings.ShowBookmarksInFullscreen)
+            {
+                Log.Information($"ShowBookmarksInFullscreen changed from '{settings.ShowBookmarksInFullscreen}' to '{updatedSettings.ShowBookmarksInFullscreen}'");
+                settings.ShowBookmarksInFullscreen = updatedSettings.ShowBookmarksInFullscreen;
+                hasChanges = true;
+            }
+
+            if (settings.ShowVideoNavigation != updatedSettings.ShowVideoNavigation)
+            {
+                Log.Information($"ShowVideoNavigation changed from '{settings.ShowVideoNavigation}' to '{updatedSettings.ShowVideoNavigation}'");
+                settings.ShowVideoNavigation = updatedSettings.ShowVideoNavigation;
+                hasChanges = true;
+            }
+
+            if (settings.ShowClipToolsOnClips != updatedSettings.ShowClipToolsOnClips)
+            {
+                Log.Information($"ShowClipToolsOnClips changed from '{settings.ShowClipToolsOnClips}' to '{updatedSettings.ShowClipToolsOnClips}'");
+                settings.ShowClipToolsOnClips = updatedSettings.ShowClipToolsOnClips;
+                hasChanges = true;
+            }
+
+            if (settings.ShowLiveSessionCard != updatedSettings.ShowLiveSessionCard)
+            {
+                Log.Information($"ShowLiveSessionCard changed from '{settings.ShowLiveSessionCard}' to '{updatedSettings.ShowLiveSessionCard}'");
+                settings.ShowLiveSessionCard = updatedSettings.ShowLiveSessionCard;
+                hasChanges = true;
+            }
+
+            if (settings.DiscordRichPresence != updatedSettings.DiscordRichPresence)
+            {
+                Log.Information($"DiscordRichPresence changed from '{settings.DiscordRichPresence}' to '{updatedSettings.DiscordRichPresence}'");
+                settings.DiscordRichPresence = updatedSettings.DiscordRichPresence;
+                DiscordPresenceService.Refresh();
+                hasChanges = true;
+            }
+
             if (settings.EnableSeparateAudioTracks != updatedSettings.EnableSeparateAudioTracks)
             {
                 Log.Information($"EnableSeparateAudioTracks changed from '{settings.EnableSeparateAudioTracks}' to '{updatedSettings.EnableSeparateAudioTracks}'");
@@ -329,6 +457,42 @@ namespace Segra.Backend.Core
             {
                 Log.Information($"AudioOutputMode changed from '{settings.AudioOutputMode}' to '{updatedSettings.AudioOutputMode}'");
                 settings.AudioOutputMode = updatedSettings.AudioOutputMode;
+                hasChanges = true;
+            }
+
+            if (!settings.ApplicationAudioCaptures.SequenceEqual(updatedSettings.ApplicationAudioCaptures))
+            {
+                Log.Information($"ApplicationAudioCaptures changed from '[{string.Join(", ", settings.ApplicationAudioCaptures.Select(a => a.Exe))}]' to '[{string.Join(", ", updatedSettings.ApplicationAudioCaptures.Select(a => a.Exe))}]'");
+                settings.ApplicationAudioCaptures = updatedSettings.ApplicationAudioCaptures;
+                hasChanges = true;
+            }
+
+            if (settings.WebcamEnabled != updatedSettings.WebcamEnabled)
+            {
+                Log.Information($"WebcamEnabled changed from '{settings.WebcamEnabled}' to '{updatedSettings.WebcamEnabled}'");
+                settings.WebcamEnabled = updatedSettings.WebcamEnabled;
+                hasChanges = true;
+            }
+
+            if (settings.WebcamDeviceId != updatedSettings.WebcamDeviceId)
+            {
+                Log.Information($"WebcamDeviceId changed from '{settings.WebcamDeviceId}' to '{updatedSettings.WebcamDeviceId}'");
+                settings.WebcamDeviceId = updatedSettings.WebcamDeviceId;
+                hasChanges = true;
+            }
+
+            if (settings.WebcamX != updatedSettings.WebcamX || settings.WebcamY != updatedSettings.WebcamY)
+            {
+                Log.Information($"Webcam position changed from '{settings.WebcamX}, {settings.WebcamY}' to '{updatedSettings.WebcamX}, {updatedSettings.WebcamY}'");
+                settings.WebcamX = updatedSettings.WebcamX;
+                settings.WebcamY = updatedSettings.WebcamY;
+                hasChanges = true;
+            }
+
+            if (settings.WebcamSize != updatedSettings.WebcamSize)
+            {
+                Log.Information($"WebcamSize changed from '{settings.WebcamSize}' to '{updatedSettings.WebcamSize}'");
+                settings.WebcamSize = updatedSettings.WebcamSize;
                 hasChanges = true;
             }
 
@@ -378,6 +542,13 @@ namespace Segra.Backend.Core
                     GameModeService.EnforceDisabledIfEnabled();
                 }
 #endif
+                hasChanges = true;
+            }
+
+            if (settings.SplitSessionsIntoMatches != updatedSettings.SplitSessionsIntoMatches)
+            {
+                Log.Information($"SplitSessionsIntoMatches changed from '{settings.SplitSessionsIntoMatches}' to '{updatedSettings.SplitSessionsIntoMatches}'");
+                settings.SplitSessionsIntoMatches = updatedSettings.SplitSessionsIntoMatches;
                 hasChanges = true;
             }
 
@@ -454,6 +625,60 @@ namespace Segra.Backend.Core
                     current.WarThunder.Enabled = updated.WarThunder.Enabled;
                     hasChanges = true;
                 }
+                if (current.RainbowSixSiege.Enabled != updated.RainbowSixSiege.Enabled)
+                {
+                    Log.Information($"GameIntegrations.RainbowSixSiege.Enabled changed from '{current.RainbowSixSiege.Enabled}' to '{updated.RainbowSixSiege.Enabled}'");
+                    current.RainbowSixSiege.Enabled = updated.RainbowSixSiege.Enabled;
+                    hasChanges = true;
+                }
+                if (current.Wardogs.Enabled != updated.Wardogs.Enabled)
+                {
+                    Log.Information($"GameIntegrations.Wardogs.Enabled changed from '{current.Wardogs.Enabled}' to '{updated.Wardogs.Enabled}'");
+                    current.Wardogs.Enabled = updated.Wardogs.Enabled;
+                    hasChanges = true;
+                }
+                if (current.Deadlock.Enabled != updated.Deadlock.Enabled)
+                {
+                    Log.Information($"GameIntegrations.Deadlock.Enabled changed from '{current.Deadlock.Enabled}' to '{updated.Deadlock.Enabled}'");
+                    current.Deadlock.Enabled = updated.Deadlock.Enabled;
+                    hasChanges = true;
+                }
+                if (current.Battlefield6.Enabled != updated.Battlefield6.Enabled)
+                {
+                    Log.Information($"GameIntegrations.Battlefield6.Enabled changed from '{current.Battlefield6.Enabled}' to '{updated.Battlefield6.Enabled}'");
+                    current.Battlefield6.Enabled = updated.Battlefield6.Enabled;
+                    hasChanges = true;
+                }
+                if (current.Valorant.Enabled != updated.Valorant.Enabled)
+                {
+                    Log.Information($"GameIntegrations.Valorant.Enabled changed from '{current.Valorant.Enabled}' to '{updated.Valorant.Enabled}'");
+                    current.Valorant.Enabled = updated.Valorant.Enabled;
+                    hasChanges = true;
+                }
+                if (current.Overwatch.Enabled != updated.Overwatch.Enabled)
+                {
+                    Log.Information($"GameIntegrations.Overwatch.Enabled changed from '{current.Overwatch.Enabled}' to '{updated.Overwatch.Enabled}'");
+                    current.Overwatch.Enabled = updated.Overwatch.Enabled;
+                    hasChanges = true;
+                }
+                if (current.Fortnite.Enabled != updated.Fortnite.Enabled)
+                {
+                    Log.Information($"GameIntegrations.Fortnite.Enabled changed from '{current.Fortnite.Enabled}' to '{updated.Fortnite.Enabled}'");
+                    current.Fortnite.Enabled = updated.Fortnite.Enabled;
+                    hasChanges = true;
+                }
+                if (current.TheFinals.Enabled != updated.TheFinals.Enabled)
+                {
+                    Log.Information($"GameIntegrations.TheFinals.Enabled changed from '{current.TheFinals.Enabled}' to '{updated.TheFinals.Enabled}'");
+                    current.TheFinals.Enabled = updated.TheFinals.Enabled;
+                    hasChanges = true;
+                }
+                if (current.ModernWarfare4.Enabled != updated.ModernWarfare4.Enabled)
+                {
+                    Log.Information($"GameIntegrations.ModernWarfare4.Enabled changed from '{current.ModernWarfare4.Enabled}' to '{updated.ModernWarfare4.Enabled}'");
+                    current.ModernWarfare4.Enabled = updated.ModernWarfare4.Enabled;
+                    hasChanges = true;
+                }
             }
 
             if (updatedSettings.Games != null)
@@ -476,13 +701,18 @@ namespace Segra.Backend.Core
                 hasChanges = true;
             }
 
+            bool rejectedFolder = false;
             if (settings.ContentFolder != updatedSettings.ContentFolder)
             {
                 Log.Information($"ContentFolder changed from '{settings.ContentFolder}' to '{updatedSettings.ContentFolder}'");
 
+                if (!IsAbsolutePath(updatedSettings.ContentFolder) || !TryCreateDirectory(updatedSettings.ContentFolder))
+                {
+                    Log.Warning($"Ignoring content folder '{updatedSettings.ContentFolder}': not an absolute path or can't be created");
+                    rejectedFolder = true;
+                }
                 // Check if the new folder would exceed storage limit
-                bool shouldProceed = await StorageWarningService.CheckContentFolderChange(updatedSettings.ContentFolder);
-                if (shouldProceed)
+                else if (await StorageWarningService.CheckContentFolderChange(updatedSettings.ContentFolder))
                 {
                     settings.ContentFolder = updatedSettings.ContentFolder;
                     hasChanges = true;
@@ -490,11 +720,22 @@ namespace Segra.Backend.Core
                 // If not proceeding, a warning modal was sent to the frontend
             }
 
+            string? previousCacheFolder = null;
             if (settings.CacheFolder != updatedSettings.CacheFolder)
             {
                 Log.Information($"CacheFolder changed from '{settings.CacheFolder}' to '{updatedSettings.CacheFolder}'");
-                settings.CacheFolder = updatedSettings.CacheFolder;
-                hasChanges = true;
+
+                if (!IsAbsolutePath(updatedSettings.CacheFolder) || !TryCreateDirectory(updatedSettings.CacheFolder))
+                {
+                    Log.Warning($"Ignoring cache folder '{updatedSettings.CacheFolder}': not an absolute path or can't be created");
+                    rejectedFolder = true;
+                }
+                else
+                {
+                    previousCacheFolder = settings.CacheFolder;
+                    settings.CacheFolder = updatedSettings.CacheFolder;
+                    hasChanges = true;
+                }
             }
 
             if (settings.RecordingMode != updatedSettings.RecordingMode)
@@ -515,6 +756,20 @@ namespace Segra.Backend.Core
             {
                 Log.Information($"ReplayBufferMaxSize changed from '{settings.ReplayBufferMaxSize}' to '{updatedSettings.ReplayBufferMaxSize}'");
                 settings.ReplayBufferMaxSize = updatedSettings.ReplayBufferMaxSize;
+                hasChanges = true;
+            }
+
+            if (settings.AlwaysOnReplayBuffer != updatedSettings.AlwaysOnReplayBuffer)
+            {
+                Log.Information($"AlwaysOnReplayBuffer changed from '{settings.AlwaysOnReplayBuffer}' to '{updatedSettings.AlwaysOnReplayBuffer}'");
+                settings.AlwaysOnReplayBuffer = updatedSettings.AlwaysOnReplayBuffer;
+                hasChanges = true;
+            }
+
+            if (settings.ClearReplayBufferAfterSave != updatedSettings.ClearReplayBufferAfterSave)
+            {
+                Log.Information($"ClearReplayBufferAfterSave changed from '{settings.ClearReplayBufferAfterSave}' to '{updatedSettings.ClearReplayBufferAfterSave}'");
+                settings.ClearReplayBufferAfterSave = updatedSettings.ClearReplayBufferAfterSave;
                 hasChanges = true;
             }
 
@@ -543,6 +798,14 @@ namespace Segra.Backend.Core
             {
                 Log.Information($"EnableHdr changed from '{settings.EnableHdr}' to '{updatedSettings.EnableHdr}'");
                 settings.EnableHdr = updatedSettings.EnableHdr;
+                hasChanges = true;
+            }
+
+            if (settings.GpuPriority != updatedSettings.GpuPriority)
+            {
+                Log.Information($"GpuPriority changed from '{settings.GpuPriority}' to '{updatedSettings.GpuPriority}'");
+                settings.GpuPriority = updatedSettings.GpuPriority;
+                OBSService.ApplyGpuPrioritySetting();
                 hasChanges = true;
             }
 
@@ -575,6 +838,7 @@ namespace Segra.Backend.Core
             {
                 Log.Information($"Encoder changed from '{settings.Encoder}' to '{updatedSettings.Encoder}'");
                 settings.Encoder = updatedSettings.Encoder;
+                settings.UnavailableCodec = null;
 
                 // When encoder changes, automatically select an appropriate codec
                 var newCodec = OBSService.SelectDefaultCodec(settings.Encoder, AppState.Instance.Codecs);
@@ -608,10 +872,16 @@ namespace Segra.Backend.Core
                 {
                     Log.Warning($"Codec change before OBS initialization, skipping");
                 }
+                else if (!AppState.Instance.Codecs.Any(c => c.InternalEncoderId.Equals(updatedSettings.Codec.InternalEncoderId, StringComparison.OrdinalIgnoreCase)))
+                {
+                    Log.Warning($"Codec '{updatedSettings.Codec.FriendlyName}' is not available on this system, keeping '{settings.Codec.FriendlyName}'");
+                    hasChanges = true;
+                }
                 else
                 {
                     Log.Information($"Codec changed from '{settings.Codec.FriendlyName}' to '{updatedSettings.Codec.FriendlyName}'");
                     settings.Codec = updatedSettings.Codec;
+                    settings.UnavailableCodec = null;
                     hasChanges = true;
                 }
             }
@@ -623,9 +893,60 @@ namespace Segra.Backend.Core
                 hasChanges = true;
             }
 
+            if (settings.UnlimitedStorage != updatedSettings.UnlimitedStorage)
+            {
+                Log.Information($"UnlimitedStorage changed from '{settings.UnlimitedStorage}' to '{updatedSettings.UnlimitedStorage}'");
+                settings.UnlimitedStorage = updatedSettings.UnlimitedStorage;
+                hasChanges = true;
+            }
+
+            if (settings.ExcludeClipsFromStorageLimit != updatedSettings.ExcludeClipsFromStorageLimit)
+            {
+                Log.Information($"ExcludeClipsFromStorageLimit changed from '{settings.ExcludeClipsFromStorageLimit}' to '{updatedSettings.ExcludeClipsFromStorageLimit}'");
+                settings.ExcludeClipsFromStorageLimit = updatedSettings.ExcludeClipsFromStorageLimit;
+                hasChanges = true;
+            }
+
+            bool autoDeleteChanged = false;
+            if (settings.AutoDeleteOldContent != updatedSettings.AutoDeleteOldContent)
+            {
+                Log.Information($"AutoDeleteOldContent changed from '{settings.AutoDeleteOldContent}' to '{updatedSettings.AutoDeleteOldContent}'");
+                settings.AutoDeleteOldContent = updatedSettings.AutoDeleteOldContent;
+                autoDeleteChanged = true;
+            }
+
+            if (settings.AutoDeleteAfterDays != updatedSettings.AutoDeleteAfterDays)
+            {
+                Log.Information($"AutoDeleteAfterDays changed from '{settings.AutoDeleteAfterDays}' to '{updatedSettings.AutoDeleteAfterDays}'");
+                settings.AutoDeleteAfterDays = Math.Max(1, updatedSettings.AutoDeleteAfterDays);
+                autoDeleteChanged = true;
+            }
+
+            if (settings.AutoDeleteClipsAndHighlights != updatedSettings.AutoDeleteClipsAndHighlights)
+            {
+                Log.Information($"AutoDeleteClipsAndHighlights changed from '{settings.AutoDeleteClipsAndHighlights}' to '{updatedSettings.AutoDeleteClipsAndHighlights}'");
+                settings.AutoDeleteClipsAndHighlights = updatedSettings.AutoDeleteClipsAndHighlights;
+                autoDeleteChanged = true;
+            }
+
+            if (autoDeleteChanged)
+            {
+                hasChanges = true;
+                _ = Task.Run(StorageService.DeleteExpiredContent);
+            }
+
+            if (settings.GameSubfolders != updatedSettings.GameSubfolders)
+            {
+                Log.Information($"GameSubfolders changed from '{settings.GameSubfolders}' to '{updatedSettings.GameSubfolders}'");
+                settings.GameSubfolders = updatedSettings.GameSubfolders;
+                hasChanges = true;
+                _ = Task.Run(ContentService.ApplyGameSubfoldersAsync);
+            }
+
             if (!settings.InputDevices.SequenceEqual(updatedSettings.InputDevices, new DeviceSettingEqualityComparer()))
             {
-                Log.Information($"InputDevice changed from '[{string.Join(", ", settings.InputDevices.Select(d => $"{d.Name}"))}]' to '[{string.Join(", ", updatedSettings.InputDevices.Select(d => $"{d.Name}"))}]'");
+                static string Describe(DeviceSetting d) => $"{d.Name} (noiseSuppression={d.NoiseSuppression}, forceMono={d.ForceMono})";
+                Log.Information($"InputDevice changed from '[{string.Join(", ", settings.InputDevices.Select(Describe))}]' to '[{string.Join(", ", updatedSettings.InputDevices.Select(Describe))}]'");
                 settings.InputDevices = updatedSettings.InputDevices;
                 hasChanges = true;
             }
@@ -634,27 +955,6 @@ namespace Segra.Backend.Core
             {
                 Log.Information($"OutputDevice changed from '[{string.Join(", ", settings.OutputDevices.Select(d => $"{d.Name}"))}]' to '[{string.Join(", ", updatedSettings.OutputDevices.Select(d => $"{d.Name}"))}]'");
                 settings.OutputDevices = updatedSettings.OutputDevices;
-                hasChanges = true;
-            }
-
-            if (!settings.ProcessAudioSources.SequenceEqual(updatedSettings.ProcessAudioSources, new DeviceSettingEqualityComparer()))
-            {
-                Log.Information($"ProcessAudioSources changed from '[{string.Join(", ", settings.ProcessAudioSources.Select(d => $"{d.Name}"))}]' to '[{string.Join(", ", updatedSettings.ProcessAudioSources.Select(d => $"{d.Name}"))}]'");
-                settings.ProcessAudioSources = updatedSettings.ProcessAudioSources;
-                hasChanges = true;
-            }
-
-            if (settings.ForceMonoInputSources != updatedSettings.ForceMonoInputSources)
-            {
-                Log.Information($"ForceMonoInputSources changed from '{settings.ForceMonoInputSources}' to '{updatedSettings.ForceMonoInputSources}'");
-                settings.ForceMonoInputSources = updatedSettings.ForceMonoInputSources;
-                hasChanges = true;
-            }
-
-            if (settings.InputNoiseSuppression != updatedSettings.InputNoiseSuppression)
-            {
-                Log.Information($"InputNoiseSuppression changed from '{settings.InputNoiseSuppression}' to '{updatedSettings.InputNoiseSuppression}'");
-                settings.InputNoiseSuppression = updatedSettings.InputNoiseSuppression;
                 hasChanges = true;
             }
 
@@ -679,14 +979,6 @@ namespace Segra.Backend.Core
                 hasChanges = true;
             }
 
-            if ((settings.LastWindowState == null && updatedSettings.LastWindowState != null) ||
-                (settings.LastWindowState != null && updatedSettings.LastWindowState == null) ||
-                (settings.LastWindowState != null && updatedSettings.LastWindowState != null && !settings.LastWindowState.Equals(updatedSettings.LastWindowState)))
-            {
-                settings.LastWindowState = updatedSettings.LastWindowState;
-                hasChanges = true;
-            }
-
             if ((settings.SelectedDisplay == null && updatedSettings.SelectedDisplay != null) ||
                 (settings.SelectedDisplay != null && updatedSettings.SelectedDisplay == null) ||
                 (settings.SelectedDisplay != null && updatedSettings.SelectedDisplay != null && !settings.SelectedDisplay.Equals(updatedSettings.SelectedDisplay)))
@@ -699,13 +991,6 @@ namespace Segra.Backend.Core
                 {
                     OBSService.UpdateMonitorCapture();
                 }
-                hasChanges = true;
-            }
-
-            if (settings.DisplayCaptureMethod != updatedSettings.DisplayCaptureMethod)
-            {
-                Log.Information($"DisplayCaptureMethod changed from '{settings.DisplayCaptureMethod}' to '{updatedSettings.DisplayCaptureMethod}'");
-                settings.DisplayCaptureMethod = updatedSettings.DisplayCaptureMethod;
                 hasChanges = true;
             }
 
@@ -758,6 +1043,13 @@ namespace Segra.Backend.Core
                 hasChanges = true;
                 _ = Task.Run(() => UpdateService.UpdateAppIfNecessary(forceCheck: true));
                 _ = Task.Run(() => UpdateService.GetReleaseNotes(forceCheck: true));
+            }
+
+            if (settings.ShowReleaseNotes != updatedSettings.ShowReleaseNotes)
+            {
+                Log.Information($"ShowReleaseNotes changed from '{settings.ShowReleaseNotes}' to '{updatedSettings.ShowReleaseNotes}'");
+                settings.ShowReleaseNotes = updatedSettings.ShowReleaseNotes;
+                hasChanges = true;
             }
 
             if (settings.RunOnStartup != updatedSettings.RunOnStartup)
@@ -821,10 +1113,10 @@ namespace Segra.Backend.Core
                 hasChanges = true;
             }
 
-            if (updatedSettings.Keybindings != null)
+            if (updatedSettings.Hotkeys != null)
             {
-                settings.Keybindings = updatedSettings.Keybindings;
-                KeybindCaptureService.RefreshKeybindingsCache();
+                settings.Hotkeys = updatedSettings.Hotkeys;
+                HotkeyCaptureService.RefreshHotkeysCache();
                 hasChanges = true;
             }
 
@@ -839,8 +1131,33 @@ namespace Segra.Backend.Core
                 // End bulk update without saving if no changes were made
                 settings._isBulkUpdating = false;
                 Log.Information("No settings changes detected");
+
+                if (rejectedFolder)
+                    await MessageService.SendSettingsToFrontend("Folder path rejected");
+            }
+
+            if (previousCacheFolder != null)
+                await MigrateCacheFolder(previousCacheFolder, settings.CacheFolder);
+        }
+
+        private static bool IsAbsolutePath(string? path) =>
+            !string.IsNullOrWhiteSpace(path) && Path.IsPathFullyQualified(path);
+
+        private static bool TryCreateDirectory(string path)
+        {
+            try
+            {
+                Directory.CreateDirectory(path);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Could not create folder '{path}': {ex.Message}");
+                return false;
             }
         }
+
+        private static int _invalidMetadataLogged;
 
         public static async Task LoadContentFromFolderIntoState(bool sendToFrontend = true, bool awaitMigrations = true)
         {
@@ -853,6 +1170,7 @@ namespace Segra.Backend.Core
 
             var contentTypes = Enum.GetValues(typeof(Content.ContentType)).Cast<Content.ContentType>().ToArray();
             var content = new List<Content>();
+            int invalidMetadataCount = 0;
 
             try
             {
@@ -880,7 +1198,7 @@ namespace Segra.Backend.Core
 
                             if (metadata == null || !File.Exists(metadata.FilePath))
                             {
-                                Log.Warning($"Invalid or missing metadata for file: {serializedMetadataFilePath}");
+                                invalidMetadataCount++;
                                 continue;
                             }
 
@@ -915,6 +1233,9 @@ namespace Segra.Backend.Core
                 }
 
                 content = content.OrderByDescending(v => v.CreatedAt).ToList();
+
+                if (invalidMetadataCount > 0 && Interlocked.Exchange(ref _invalidMetadataLogged, 1) == 0)
+                    Log.Warning($"Skipped {invalidMetadataCount} metadata files with invalid content or a missing video");
             }
             catch (Exception ex)
             {
@@ -1050,7 +1371,8 @@ namespace Segra.Backend.Core
             {
                 Id = "default",
                 Name = "Default Device",
-                Volume = 1.0f
+                Volume = 1.0f,
+                NoiseSuppression = true
             });
             Settings.Instance.OutputDevices.Add(new DeviceSetting
             {
@@ -1067,13 +1389,16 @@ namespace Segra.Backend.Core
         /// </summary>
         public static async Task MigrateCacheFolder(string oldCacheFolder, string newCacheFolder)
         {
+            using var work = BackgroundWork.Begin();
             if (string.IsNullOrEmpty(oldCacheFolder) || string.IsNullOrEmpty(newCacheFolder))
             {
                 Log.Warning("Cannot migrate cache: old or new folder path is empty");
                 return;
             }
 
-            if (string.Equals(oldCacheFolder.Replace("/", "\\"), newCacheFolder.Replace("/", "\\"), StringComparison.OrdinalIgnoreCase))
+            static string Canonical(string path) => Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+            if (string.Equals(Canonical(oldCacheFolder), Canonical(newCacheFolder),
+                OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
             {
                 Log.Information("Cache folder unchanged, no migration needed");
                 return;
@@ -1083,8 +1408,8 @@ namespace Segra.Backend.Core
 
             foreach (var folderName in foldersToMigrate)
             {
-                string sourcePath = Path.Combine(oldCacheFolder.Replace("/", "\\"), folderName);
-                string destPath = Path.Combine(newCacheFolder.Replace("/", "\\"), folderName);
+                string sourcePath = Path.Combine(Canonical(oldCacheFolder), folderName);
+                string destPath = Path.Combine(Canonical(newCacheFolder), folderName);
 
                 if (!Directory.Exists(sourcePath))
                 {

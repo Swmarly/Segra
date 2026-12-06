@@ -17,14 +17,22 @@ namespace Segra.Backend.Games
         private static Dictionary<string, GameEntry> _exeToEntry = new(StringComparer.OrdinalIgnoreCase);
         private static Dictionary<int, GameEntry> _steamIdToEntry = new();
         private static List<GameEntry> _gamesList = [];
+        private static List<GameEntry>? _cachedGameList;
         private static BlacklistEntry _blacklist = new();
         private static readonly ConcurrentDictionary<string, Regex> _wildcardRegexCache = new();
         private static bool _isInitialized = false;
+        private static Task? _initTask;
+        private static readonly object _initLock = new();
 
-        public static async Task InitializeAsync()
+        // Shared by game detection and migrations, so the catalog is only loaded once
+        public static Task InitializeAsync()
         {
-            if (_isInitialized) return;
+            lock (_initLock)
+                return _initTask ??= InitializeCoreAsync();
+        }
 
+        private static async Task InitializeCoreAsync()
+        {
             await DownloadGamesJsonIfNeededAsync();
             LoadGamesFromJson();
             await DownloadBlacklistJsonIfNeededAsync();
@@ -61,9 +69,13 @@ namespace Segra.Backend.Games
         }
 
         // Exe pattern match first, then Steam app id (install-folder granularity, as a fallback).
-        public static GameEntry? ResolveEntryFromExePath(string exePath)
+        public static GameEntry? ResolveEntryFromExePath(string exePath) =>
+            _isInitialized ? ResolveEntryCore(exePath) : null;
+
+        // Also used while the catalog is loading, before _isInitialized is set
+        private static GameEntry? ResolveEntryCore(string exePath)
         {
-            if (!_isInitialized || string.IsNullOrEmpty(exePath))
+            if (string.IsNullOrEmpty(exePath))
                 return null;
 
             string normalizedPath = exePath.Replace("\\", "/");
@@ -83,7 +95,23 @@ namespace Segra.Backend.Games
             return null;
         }
 
+        public static GameEntry? FindEntry(int? igdbId, string name)
+        {
+            if (!_isInitialized) return null;
+            if (igdbId != null && _gamesList.FirstOrDefault(e => e.Igdb?.Id == igdbId) is { } byId)
+                return byId;
+            return _gamesList.FirstOrDefault(e => string.Equals(e.Name, name, StringComparison.OrdinalIgnoreCase));
+        }
+
         public static string? GetGameNameFromExePath(string exePath) => ResolveEntryFromExePath(exePath)?.Name;
+
+        public static string? GetCanonicalGameNameFromExePath(string exePath)
+        {
+            var entry = ResolveEntryFromExePath(exePath);
+            if (entry?.Igdb?.Id is int id && GetIgdbIdToNameMap().TryGetValue(id, out var canonical))
+                return canonical;
+            return entry?.Name;
+        }
 
         public static int? GetIgdbIdFromExePath(string exePath) => ResolveEntryFromExePath(exePath)?.Igdb?.Id;
 
@@ -155,13 +183,14 @@ namespace Segra.Backend.Games
 
         public static List<GameEntry> GetGameList()
         {
-            return _gamesList.Select(game => new GameEntry
+            return _cachedGameList ??= _gamesList.Select(game => new GameEntry
             {
                 Name = game.Name,
                 Executables = game.Executables.Select(exe => exe.Replace("/", "\\")).ToList(),
                 Icon = game.Icon,
                 IgdbId = game.Igdb?.Id,
-                SteamId = game.SteamId
+                SteamId = game.SteamId,
+                CoverImageId = game.SteamId?.ToString() ?? game.Igdb?.CoverImageId
             }).ToList();
         }
 
@@ -180,6 +209,7 @@ namespace Segra.Backend.Games
                     GameEntry? entry = gameSetting.IgdbId.HasValue
                         ? _gamesList.FirstOrDefault(e => e.Igdb?.Id == gameSetting.IgdbId.Value)
                         : _gamesList.FirstOrDefault(e => string.Equals(e.Name, gameSetting.Name, StringComparison.OrdinalIgnoreCase));
+                    entry ??= gameSetting.Paths.Select(ResolveEntryCore).FirstOrDefault(e => e != null);
 
                     if (entry == null) continue;
 
@@ -198,6 +228,19 @@ namespace Segra.Backend.Games
                         gameSetting.Icon = entry.Icon;
                         changed = true;
                     }
+                    if (entry.Icon != null && gameSetting.CustomIcon != null)
+                    {
+                        gameSetting.CustomIcon = null;
+                        changed = true;
+                    }
+                    // Paths the catalog already matches are dropped, the entry is matched through the catalog.
+                    // A new list, since detection may be reading the old one.
+                    var paths = gameSetting.Paths.Where(path => !IsCatalogPathOf(entry, path)).ToList();
+                    if (paths.Count != gameSetting.Paths.Count)
+                    {
+                        gameSetting.Paths = paths;
+                        changed = true;
+                    }
                 }
 
                 if (changed)
@@ -211,6 +254,17 @@ namespace Segra.Backend.Games
             {
                 Log.Warning(ex, "Failed to reconcile game settings with catalog");
             }
+        }
+
+        // Runs while the catalog loads, so it can't use ResolveEntryFromExePath (not initialized yet)
+        private static bool IsCatalogPathOf(GameEntry entry, string path)
+        {
+            string normalized = path.Replace("\\", "/");
+            if (entry.Executables.Any(exe => string.Equals(exe.Replace("\\", "/"), normalized, StringComparison.OrdinalIgnoreCase)
+                    || MatchesExePattern(path, exe)))
+                return true;
+            return entry.Executables.Count == 0 && entry.SteamId is int steamId
+                && SteamUtils.GetAppInfoFromExePath(path)?.AppId == steamId;
         }
 
         public static IReadOnlyDictionary<int, string> GetIgdbIdToNameMap()
@@ -269,9 +323,12 @@ namespace Segra.Backend.Games
 
             try
             {
-                string jsonContent = File.ReadAllText(jsonPath);
-                _gamesList = JsonSerializer.Deserialize<List<GameEntry>>(jsonContent) ?? [];
+                using (var stream = File.OpenRead(jsonPath))
+                {
+                    _gamesList = JsonSerializer.Deserialize<List<GameEntry>>(stream) ?? [];
+                }
 
+                _cachedGameList = null;
                 _gameExePaths.Clear();
                 _exeToEntry.Clear();
                 _steamIdToEntry.Clear();
@@ -311,6 +368,19 @@ namespace Segra.Backend.Games
             _ = Task.Run(ContentService.SyncContentGameNamesByIgdb);
         }
 
+        private static void AddUserAgent(HttpClient httpClient)
+        {
+            if (Settings.Instance.AirplaneMode)
+            {
+                httpClient.DefaultRequestHeaders.UserAgent.TryParseAdd("Segra");
+                return;
+            }
+
+            string os = OperatingSystem.IsWindows() ? "Windows" : "Linux";
+            httpClient.DefaultRequestHeaders.UserAgent.TryParseAdd($"Segra/{UpdateService.GetCurrentVersion()}");
+            httpClient.DefaultRequestHeaders.UserAgent.TryParseAdd($"({os} {Environment.OSVersion.Version.ToString(3)})");
+        }
+
         private static async Task DownloadBlacklistJsonIfNeededAsync()
         {
             string appDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Segra");
@@ -321,12 +391,14 @@ namespace Segra.Backend.Games
 
             using (var httpClient = new HttpClient(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All }))
             {
-                httpClient.DefaultRequestHeaders.Add("User-Agent", "Segra");
+                httpClient.Timeout = TimeSpan.FromSeconds(60);
+                AddUserAgent(httpClient);
 
                 try
                 {
                     var headRequest = new HttpRequestMessage(HttpMethod.Head, cdnUrl);
-                    var headResponse = await httpClient.SendAsync(headRequest);
+                    using var headTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    var headResponse = await httpClient.SendAsync(headRequest, headTimeout.Token);
 
                     if (!headResponse.IsSuccessStatusCode)
                     {
@@ -418,12 +490,14 @@ namespace Segra.Backend.Games
 
             using (var httpClient = new HttpClient(new HttpClientHandler { AutomaticDecompression = DecompressionMethods.All }))
             {
-                httpClient.DefaultRequestHeaders.Add("User-Agent", "Segra");
+                httpClient.Timeout = TimeSpan.FromSeconds(60);
+                AddUserAgent(httpClient);
 
                 try
                 {
                     var headRequest = new HttpRequestMessage(HttpMethod.Head, cdnUrl);
-                    var headResponse = await httpClient.SendAsync(headRequest);
+                    using var headTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                    var headResponse = await httpClient.SendAsync(headRequest, headTimeout.Token);
 
                     if (!headResponse.IsSuccessStatusCode)
                     {
@@ -503,15 +577,16 @@ namespace Segra.Backend.Games
             // file itself uses the nested `igdb` object above.
             [JsonPropertyName("igdbId")]
             public int? IgdbId { get; set; }
+
+            // Cover id for https://segra.tv/api/games/cover/{id}, only populated for the frontend game list
+            [JsonPropertyName("coverImageId")]
+            public string? CoverImageId { get; set; }
         }
 
         public class IgdbInfo
         {
             [JsonPropertyName("id")]
             public int Id { get; set; }
-
-            [JsonPropertyName("name")]
-            public string? Name { get; set; }
 
             [JsonPropertyName("cover_image_id")]
             public string? CoverImageId { get; set; }

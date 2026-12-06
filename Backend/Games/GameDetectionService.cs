@@ -10,7 +10,6 @@ using System.Text.RegularExpressions;
 using System.Xml.Linq;
 #if WINDOWS
 using System.Security;
-using System.Management;
 #endif
 
 namespace Segra.Backend.Games
@@ -18,22 +17,22 @@ namespace Segra.Backend.Games
     public static class GameDetectionService
     {
         public static bool PreventRetryRecording { get; set; } = false;
-#if WINDOWS
-        private static ManagementEventWatcher? processStartWatcher;
-        private static ManagementEventWatcher? processStopWatcher;
-#endif
         private static readonly Dictionary<string, string> deviceToDrive = new();
         private static bool _running;
         private static System.Threading.Timer? _processCheckTimer;
-#if !WINDOWS
-        // Snapshot of PIDs seen on the previous /proc scan, to synthesize start/stop events.
+        // Snapshot of PIDs seen on the previous process scan, to synthesize start/stop events.
         private static HashSet<int> _knownPids = new();
         private static System.Threading.Timer? _procPollTimer;
         private static int _pollInProgress;
+#if !WINDOWS
         // Steam/Proton install dir of the game being recorded. Proton runs the game's Windows .exe under
         // Wine, so its Linux PIDs are volatile; every process in the session shares this path, so we track
         // it to detect when the game closes (instead of a single PID that may exit mid-session).
         private static string? _recordingSteamInstallPath;
+        // Proton game whose start failed; not retried until it closes
+        private static string? _failedSteamInstallPath;
+        // First sighting of pids that still showed the Wine loader; Wine renames a process to its exe shortly after exec
+        private static readonly Dictionary<int, DateTime> _wineStarting = new();
 #endif
 
         public static async Task StartAsync()
@@ -43,8 +42,16 @@ namespace Segra.Backend.Games
 
             _running = true;
 
-            await GameUtils.InitializeAsync();
+            try
+            {
+                await GameUtils.InitializeAsync();
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to load game lists");
+            }
 
+            ForegroundHook.Start();
             _ = Task.Run(() =>
             {
                 try
@@ -86,7 +93,8 @@ namespace Segra.Backend.Games
 #if WINDOWS
             return exePath.StartsWith("C:/Windows/System32/")
                 || exePath.StartsWith("C:/Windows/SysWOW64/")
-                || exePath.StartsWith("C:/Program Files/Git/");
+                || exePath.StartsWith("C:/Program Files/Git/")
+                || exePath.Contains("inject-helper64.exe", StringComparison.OrdinalIgnoreCase);
 #else
             return exePath.StartsWith("/usr/")
                 || exePath.StartsWith("/bin/")
@@ -99,40 +107,71 @@ namespace Segra.Backend.Games
         }
 
 #if WINDOWS
+        [DllImport("psapi.dll", SetLastError = true)]
+        private static extern bool EnumProcesses([Out] int[] processIds, int size, out int bytesReturned);
+
+        private static int[] _pidBuffer = new int[1024];
+
         private static void Start()
         {
             Log.Information("Starting process monitoring...");
             InitializeDriveMappings();
 
-            processStartWatcher = new ManagementEventWatcher(new WqlEventQuery("SELECT * FROM __InstanceCreationEvent WITHIN 1 WHERE TargetInstance isa \"Win32_Process\""));
-            processStartWatcher.EventArrived += OnProcessStarted;
-            processStartWatcher.Start();
-
-            processStopWatcher = new ManagementEventWatcher(new WqlEventQuery("SELECT * FROM __InstanceDeletionEvent WITHIN 1 WHERE TargetInstance isa \"Win32_Process\""));
-            processStopWatcher.EventArrived += OnProcessStopped;
-            processStopWatcher.Start();
+            // Polled here because WMI process events make the WMI service enumerate every process each second
+            _knownPids = EnumerateProcessIds();
+            _procPollTimer = new System.Threading.Timer(_ => PollProcesses(), null, 1000, 1000);
 
             // Start periodic process scanning for games that might not trigger foreground events
             _processCheckTimer = new System.Threading.Timer(_ => CheckForGames(), null, 10000, 10000);
 
-            Log.Information("WMI watchers and process check timer are now active.");
+            Log.Information("Process poll timer and process check timer are now active.");
         }
 
-        private static void OnProcessStarted(object sender, EventArrivedEventArgs e)
+        private static void PollProcesses()
         {
+            if (Interlocked.Exchange(ref _pollInProgress, 1) == 1) return;
             try
             {
-                var processObj = e.NewEvent["TargetInstance"] as ManagementBaseObject;
-                if (processObj == null) return;
+                var current = EnumerateProcessIds();
+                // A failed snapshot must not look like every process exited
+                if (current.Count == 0) return;
 
-                int pid = Convert.ToInt32(processObj["Handle"]);
-                string exePath = ResolveProcessPath(pid);
+                foreach (int pid in current)
+                {
+                    if (!_knownPids.Contains(pid))
+                        HandleProcessStarted(pid, ResolveProcessPath(pid));
+                }
 
-                HandleProcessStarted(pid, exePath);
+                foreach (int pid in _knownPids)
+                {
+                    if (!current.Contains(pid))
+                        HandleProcessStopped(pid);
+                }
+
+                _knownPids = current;
             }
             catch (Exception ex)
             {
-                Log.Error(ex, "[OnProcessStarted] Exception");
+                Log.Error($"[PollProcesses] Exception: {ex.Message}");
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _pollInProgress, 0);
+            }
+        }
+
+        private static HashSet<int> EnumerateProcessIds()
+        {
+            while (true)
+            {
+                if (!EnumProcesses(_pidBuffer, _pidBuffer.Length * sizeof(int), out int bytes))
+                    return [];
+
+                // A full buffer may have cut the list short
+                if (bytes < _pidBuffer.Length * sizeof(int))
+                    return new HashSet<int>(new ArraySegment<int>(_pidBuffer, 0, bytes / sizeof(int)));
+
+                _pidBuffer = new int[_pidBuffer.Length * 2];
             }
         }
 #else
@@ -159,18 +198,38 @@ namespace Segra.Backend.Games
             try
             {
                 var current = EnumerateProcPids();
+                var wineStarting = new HashSet<int>();
 
                 foreach (int pid in current)
                 {
                     if (_knownPids.Contains(pid)) continue;
                     string exePath = ResolveProcessPath(pid);
+                    // Not renamed to its exe yet: resolve it again on the next poll, for up to 10 s
+                    if (IsWineLoader(exePath) && DateTime.UtcNow - _wineStarting.GetValueOrDefault(pid, DateTime.UtcNow) < TimeSpan.FromSeconds(10))
+                    {
+                        _wineStarting.TryAdd(pid, DateTime.UtcNow);
+                        wineStarting.Add(pid);
+                        continue;
+                    }
                     bool wasRecording = AppState.Instance.Recording != null;
                     HandleProcessStarted(pid, exePath);
                     // If this process just started a Steam/Proton recording, remember the game's install
                     // dir so we can stop when it closes (its Wine PIDs come and go, but all share the dir).
                     if (!wasRecording && AppState.Instance.Recording != null && _recordingSteamInstallPath == null)
-                        _recordingSteamInstallPath = SteamInstallDirFromExe(exePath);
+                    {
+                        string? installDir = SteamInstallDirFromExe(exePath);
+                        if (installDir != null && AnyProcessHasSteamInstall(current, installDir))
+                            _recordingSteamInstallPath = installDir;
+                    }
                 }
+
+                // Left out of the known set so the next poll sees them as new again
+                current.ExceptWith(wineStarting);
+                foreach (int pid in _wineStarting.Keys.Except(wineStarting).ToList())
+                    _wineStarting.Remove(pid);
+
+                if (_failedSteamInstallPath != null && !AnyProcessHasSteamInstall(current, _failedSteamInstallPath))
+                    _failedSteamInstallPath = null;
 
                 if (AppState.Instance.Recording == null && AppState.Instance.PreRecording == null)
                 {
@@ -183,7 +242,7 @@ namespace Segra.Backend.Games
                     {
                         Log.Information("[OnTrackedProcessExited] Steam/Proton game closed. Stopping recording.");
                         _recordingSteamInstallPath = null;
-                        _ = Task.Run(OBSService.StopRecording);
+                        _ = Task.Run(() => OBSService.StopRecording());
                     }
                 }
                 else
@@ -248,7 +307,7 @@ namespace Segra.Backend.Games
                 if (matchesRecordingPid || matchesPreRecordingPid)
                 {
                     Log.Information($"[OnTrackedProcessExited] PID {pid} is no longer running. Stopping recording.");
-                    _ = Task.Run(OBSService.StopRecording);
+                    _ = Task.Run(() => OBSService.StopRecording(pid));
                 }
             }
             catch (Exception ex)
@@ -267,22 +326,54 @@ namespace Segra.Backend.Games
              || exePath.Contains("/SteamLinuxRuntime", StringComparison.OrdinalIgnoreCase)
              || exePath.Contains("/steamapps/common/Proton", StringComparison.OrdinalIgnoreCase)
              || exePath.Contains("/ubuntu12_32/", StringComparison.OrdinalIgnoreCase)
-             || exePath.Contains("/ubuntu12_64/", StringComparison.OrdinalIgnoreCase));
+             || exePath.Contains("/ubuntu12_64/", StringComparison.OrdinalIgnoreCase)
+             || IsWineLoader(exePath));
+
+        // The binary every Wine process starts as (nixpkgs prefixes it with a dot)
+        private static bool IsWineLoader(string exePath) =>
+            Path.GetFileName(exePath).TrimStart('.') is "wine" or "wine64" or "wine-preloader" or "wine64-preloader";
+
+        // Reads /proc/<pid>/<name> (the host's under Flatpak), or empty if unreadable.
+        private static string ReadProcFile(int pid, string name)
+        {
+            try
+            {
+                return Platform.Linux.FlatpakHost.IsFlatpak
+                    ? Platform.Linux.FlatpakHost.ReadFile($"/proc/{pid}/{name}")
+                    : File.ReadAllText($"/proc/{pid}/{name}");
+            }
+            catch { return string.Empty; /* process may have exited */ }
+        }
 
         // Reads a single variable from /proc/<pid>/environ (NUL-separated KEY=VALUE entries).
         private static string? ReadProcEnvVar(int pid, string key)
         {
-            try
-            {
-                string environ = Platform.Linux.FlatpakHost.IsFlatpak
-                    ? Platform.Linux.FlatpakHost.ReadFile($"/proc/{pid}/environ")
-                    : File.ReadAllText($"/proc/{pid}/environ");
+            foreach (var entry in ReadProcFile(pid, "environ").Split('\0'))
+                if (entry.StartsWith(key + "=", StringComparison.Ordinal))
+                    return entry[(key.Length + 1)..];
+            return null;
+        }
 
-                foreach (var entry in environ.Split('\0'))
-                    if (entry.StartsWith(key + "=", StringComparison.Ordinal))
-                        return entry[(key.Length + 1)..];
+        // Wine names the exe it runs in argv[0] (a Windows path, a unix path or a bare name, depending on how it
+        // was started) and maps that exe, so /proc/<pid>/maps has its full path.
+        // Returns "" for Wine's own processes and null when argv[0] isn't an exe (yet).
+        private static string? ResolveWineExe(int pid)
+        {
+            string exe = ReadProcFile(pid, "cmdline").Split('\0')[0];
+            if (exe.StartsWith(@"C:\windows\", StringComparison.OrdinalIgnoreCase))
+                return string.Empty;
+            if (!exe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            string fileName = "/" + exe[(exe.LastIndexOfAny(['/', '\\']) + 1)..];
+            foreach (var line in ReadProcFile(pid, "maps").Split('\n'))
+            {
+                int path = line.IndexOf('/');
+                // Skip Wine's own builtins, e.g. .../wine/x86_64-windows/start.exe
+                if (path >= 0 && line.EndsWith(fileName, StringComparison.OrdinalIgnoreCase)
+                    && !(line.Contains("/wine/") && line.Contains("-windows/")))
+                    return line[path..];
             }
-            catch { /* process may have exited or environ is unreadable */ }
             return null;
         }
 
@@ -294,11 +385,14 @@ namespace Segra.Backend.Games
             if (string.IsNullOrEmpty(install) || !Directory.Exists(install)) return null;
             try
             {
+                string[] blockedTexts = GameUtils.GetBlacklistedPathTexts();
                 string? biggest = null; long biggestLen = -1;
                 foreach (var exe in Directory.EnumerateFiles(install, "*.exe", SearchOption.AllDirectories))
                 {
                     string norm = PathUtils.Normalize(exe);
                     if (GameUtils.IsGameExePath(norm)) return norm; // catalog hit wins immediately
+                    string relative = Path.GetRelativePath(install, exe);
+                    if (blockedTexts.Any(t => relative.Contains(t, StringComparison.OrdinalIgnoreCase))) continue;
                     long len = new FileInfo(exe).Length;
                     if (len > biggestLen) { biggestLen = len; biggest = norm; }
                 }
@@ -319,7 +413,7 @@ namespace Segra.Backend.Games
         }
 
         // True while any live process still belongs to the given game's Proton session (they all carry
-        // STEAM_COMPAT_INSTALL_PATH). Only reached while recording a Proton game, so scanning environ is fine.
+        // STEAM_COMPAT_INSTALL_PATH). Only reached while recording or blocking a Proton game, so scanning environ is fine.
         private static bool AnyProcessHasSteamInstall(HashSet<int> pids, string installDir)
         {
             if (Platform.Linux.FlatpakHost.IsFlatpak)
@@ -328,20 +422,20 @@ namespace Segra.Backend.Games
                 var installPaths = Platform.Linux.FlatpakHost.ReadEnvVarValues("STEAM_COMPAT_INSTALL_PATH");
                 // A failed read must not look like the game exited.
                 if (installPaths == null) return true;
-                return installPaths.Any(p => PathUtils.Normalize(p).Equals(installDir, StringComparison.OrdinalIgnoreCase));
+                return installPaths.Any(p => PathUtils.Normalize(p).TrimEnd('/').Equals(installDir, StringComparison.OrdinalIgnoreCase));
             }
 
             foreach (int pid in pids)
             {
                 string? p = ReadProcEnvVar(pid, "STEAM_COMPAT_INSTALL_PATH");
-                if (p != null && PathUtils.Normalize(p).Equals(installDir, StringComparison.OrdinalIgnoreCase))
+                if (p != null && PathUtils.Normalize(p).TrimEnd('/').Equals(installDir, StringComparison.OrdinalIgnoreCase))
                     return true;
             }
             return false;
         }
 #endif
 
-        // Shared start-of-process handling, called from the WMI watcher (Windows) or /proc poll (Linux).
+        // Shared start-of-process handling, called from the process poll (Windows) or /proc poll (Linux).
         private static void HandleProcessStarted(int pid, string exePath)
         {
             try
@@ -354,10 +448,16 @@ namespace Segra.Backend.Games
 
                 // Capture once: teardown can null PreRecording on another thread between the check and the dereference.
                 var preRecording = AppState.Instance.PreRecording;
-                if (preRecording != null && GameUtils.IsGameExePath(exePath))
+                if (preRecording != null && GameUtils.IsGameExePath(exePath)
+                    && GameSettingsService.FindForExePath(exePath)?.Record != false)
                 {
-                    preRecording.Exe = exePath;
-                    OBSService.UpdateGameCaptureWindow(exePath);
+                    // A pending catalog game only hands off to its own executables.
+                    var pendingEntry = GameUtils.ResolveEntryFromExePath(preRecording.Exe ?? "");
+                    if (pendingEntry == null || pendingEntry == GameUtils.ResolveEntryFromExePath(exePath))
+                    {
+                        preRecording.Exe = exePath;
+                        OBSService.UpdateGameCaptureWindow(exePath);
+                    }
                 }
 
                 if (ShouldRecordGame(exePath))
@@ -372,16 +472,12 @@ namespace Segra.Backend.Games
         }
 
 #if WINDOWS
-        private static void OnProcessStopped(object sender, EventArrivedEventArgs e)
+        private static void HandleProcessStopped(int pid)
         {
             if (AppState.Instance.Recording == null && AppState.Instance.PreRecording == null) return;
 
             try
             {
-                var processObj = e.NewEvent["TargetInstance"] as ManagementBaseObject;
-                if (processObj == null) return;
-
-                int pid = Convert.ToInt32(processObj["Handle"]);
                 string exePath = ResolveProcessPath(pid);
 
                 if (IsIrrelevantProcessPath(exePath)) return;
@@ -401,7 +497,7 @@ namespace Segra.Backend.Games
                 if (matchesFileName || matchesRecordingPid || matchesPreRecordingPid)
                 {
                     Log.Information($"[OnTrackedProcessExited] Confirmed that PID {pid} is no longer running. Stopping recording.");
-                    _ = Task.Run(OBSService.StopRecording);
+                    _ = Task.Run(() => OBSService.StopRecording(pid));
                 }
             }
             catch (Exception ex)
@@ -419,13 +515,51 @@ namespace Segra.Backend.Games
                 return;
             }
 
+#if !WINDOWS
+            string? steamInstallPath = SteamInstallDirFromExe(exePath);
+            if (steamInstallPath != null && string.Equals(steamInstallPath, _failedSteamInstallPath, StringComparison.OrdinalIgnoreCase))
+                return;
+#endif
+
             Log.Information($"[StartGameRecording] Starting recording for game: PID {pid}, Path: {exePath}");
 
             string gameName = ExtractGameName(exePath);
             string? coverImageId = GameUtils.GetCoverImageIdFromExePath(exePath);
 
             AppState.Instance.PreRecording = new PreRecording { Game = gameName, Status = "Waiting to start", CoverImageId = coverImageId, Pid = pid, Exe = exePath };
-            OBSService.StartRecording(gameName, exePath, pid: pid);
+#if WINDOWS
+            _ = Task.Run(() => OBSService.StartRecording(gameName, exePath, pid: pid));
+#else
+            PreventRetryRecording = false;
+            if (!OBSService.StartRecording(gameName, exePath, pid: pid) && PreventRetryRecording)
+                _failedSteamInstallPath = steamInstallPath;
+#endif
+        }
+
+        // Starts a game recording for the focused window if it is a game, so a manual start gets the game's integrations.
+        public static bool TryStartForegroundGameRecording()
+        {
+#if WINDOWS
+            try
+            {
+                _ = GetWindowThreadProcessId(GetForegroundWindow(), out uint pid);
+                if (pid == 0 || pid == Environment.ProcessId) return false;
+
+                string exePath = ResolveProcessPath((int)pid);
+                if (string.IsNullOrEmpty(exePath) || IsIrrelevantProcessPath(exePath)) return false;
+
+                if (GameSettingsService.FindForExePath(exePath) == null && !IsDetectedGame(exePath)) return false;
+
+                Log.Information($"[ManualStart] Focused window is a game: PID {pid}, Path: {exePath}");
+                StartGameRecording((int)pid, exePath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "[ManualStart] Could not check the focused window");
+            }
+#endif
+            return false;
         }
 
 #if WINDOWS
@@ -453,16 +587,12 @@ namespace Segra.Backend.Games
         {
             if (string.IsNullOrEmpty(exePath) || AppState.Instance.Recording != null || AppState.Instance.PreRecording != null) return false;
 
-            // Normalize path for consistent comparison
-            string normalizedExePath = exePath.Replace("\\", "/");
-
             // 1. Check the unified per-game settings list (replaces whitelist/blacklist).
-            // An explicit per-game entry always wins over auto-detection: Record == true forces recording,
-            // Record == false prevents it.
+            // Record == true forces recording, Record == false prevents it, null falls through to auto-record.
             var gameSetting = GameSettingsService.FindForExePath(exePath);
-            if (gameSetting != null)
+            if (gameSetting?.Record != null)
             {
-                if (gameSetting.Record)
+                if (gameSetting.Record == true)
                 {
                     Log.Information($"Game {gameSetting.Name} has custom game settings (recording enabled), will record");
                     return true;
@@ -478,6 +608,13 @@ namespace Segra.Backend.Games
             {
                 return false;
             }
+
+            return IsDetectedGame(exePath, fileDescription);
+        }
+
+        private static bool IsDetectedGame(string exePath, string? fileDescription = null)
+        {
+            string normalizedExePath = exePath.Replace("\\", "/");
 
             // 3. Check if the game is in the games.json list by exe pattern.
             bool isKnownGame = GameUtils.IsGameExePath(exePath);
@@ -632,11 +769,11 @@ namespace Segra.Backend.Games
             }
 
             // Steam Proton/Wine games only expose a Wine preloader here (which matches no game); resolve
-            // the real Windows .exe under STEAM_COMPAT_INSTALL_PATH so detection works.
+            // the real Windows .exe under STEAM_COMPAT_INSTALL_PATH, or from the process itself for plain Wine.
             if (LooksLikeSteamRuntimeProcess(procExe))
             {
-                string? gameExe = ResolveSteamGameExe(pid);
-                if (!string.IsNullOrEmpty(gameExe)) return gameExe;
+                string? gameExe = ResolveSteamGameExe(pid) ?? ResolveWineExe(pid);
+                if (gameExe != null) return gameExe;
             }
             return procExe;
 #else
@@ -668,7 +805,7 @@ namespace Segra.Backend.Games
         }
 
 #if WINDOWS
-        private static string ResolvePathViaQueryFullProcessImageName(int pid)
+        internal static string ResolvePathViaQueryFullProcessImageName(int pid)
         {
             IntPtr hProcess = IntPtr.Zero;
             try
@@ -752,10 +889,14 @@ namespace Segra.Backend.Games
                 if (AppState.Instance.Recording != null)
                 {
                     int? recordingPid = AppState.Instance.Recording.Pid;
-                    if (recordingPid.HasValue && !IsProcessRunning(recordingPid.Value))
+                    bool trackedByInstallPath = false;
+#if !WINDOWS
+                    trackedByInstallPath = _recordingSteamInstallPath != null;
+#endif
+                    if (recordingPid.HasValue && !trackedByInstallPath && !IsProcessRunning(recordingPid.Value))
                     {
                         Log.Warning($"[ProcessCheck] Recording process PID {recordingPid} is no longer running. Stopping recording.");
-                        _ = Task.Run(OBSService.StopRecording);
+                        _ = Task.Run(() => OBSService.StopRecording(recordingPid));
                         return;
                     }
                     // Process is still running, no need to check for new games
@@ -935,7 +1076,7 @@ namespace Segra.Backend.Games
             if (string.IsNullOrEmpty(exePath)) return "Unknown";
 
             // First check if it's in our games.json database
-            string? jsonGameName = GameUtils.GetGameNameFromExePath(exePath);
+            string? jsonGameName = GameUtils.GetCanonicalGameNameFromExePath(exePath);
             if (!string.IsNullOrEmpty(jsonGameName)) return jsonGameName;
 
             // Then try Steam lookup
@@ -1234,13 +1375,18 @@ namespace Segra.Backend.Games
                 {
                     // Reset retry recording flag to allow retrying recording if the user has changed foreground window
                     PreventRetryRecording = false;
+                    _ = GetWindowThreadProcessId(hwnd, out uint pid);
 
-                    if (AppState.Instance.Recording != null) return;
+                    if (AppState.Instance.Recording is { } recording)
+                    {
+                        _lastLoggedHwnd = IntPtr.Zero;
+                        if (recording.Pid == (int)pid)
+                            OBSService.OnGameFocused(hwnd);
+                        return;
+                    }
 
                     // The foreground hook can fire repeatedly for the same window; skip if it matches what we last logged
                     if (hwnd == _lastLoggedHwnd) return;
-
-                    _ = GetWindowThreadProcessId(hwnd, out uint pid);
 
                     if (pid <= 0)
                     {
@@ -1257,7 +1403,10 @@ namespace Segra.Backend.Games
                         // foreground constantly, and are never recorded, so skip them to avoid log spam
                         if (string.Equals(Path.GetFileName(exePath), "explorer.exe", StringComparison.OrdinalIgnoreCase)
                             || exePath.StartsWith("C:/Windows/SystemApps/", StringComparison.OrdinalIgnoreCase))
+                        {
+                            _lastLoggedHwnd = hwnd;
                             return;
+                        }
 
                         string fileDescription = GetFileDescription(exePath);
 

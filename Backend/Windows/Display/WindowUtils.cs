@@ -1,7 +1,11 @@
 using Serilog;
 using System.Text;
 using Segra.Backend.Core;
+using Segra.Backend.Games;
+using Segra.Backend.Shared;
 using System.Diagnostics;
+using System.Drawing;
+using System.Drawing.Imaging;
 using Segra.Backend.Recorder;
 using Segra.Backend.Core.Models;
 using System.Runtime.InteropServices;
@@ -12,9 +16,6 @@ namespace Segra.Backend.Windows.Display
     {
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool GetClientRect(IntPtr hWnd, out RECT lpRect);
-
-        [DllImport("user32.dll", SetLastError = true)]
-        private static extern uint GetDpiForWindow(IntPtr hWnd);
 
         [DllImport("user32.dll", CharSet = CharSet.Auto)]
         private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -29,6 +30,12 @@ namespace Segra.Backend.Windows.Display
         private static extern bool IsWindowVisible(IntPtr hWnd);
 
         [DllImport("user32.dll")]
+        private static extern bool PrintWindow(IntPtr hWnd, IntPtr hdcBlt, uint nFlags);
+
+        private const uint PW_CLIENTONLY = 0x1;
+        private const uint PW_RENDERFULLCONTENT = 0x2;
+
+        [DllImport("user32.dll")]
         private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
 
         [DllImport("user32.dll")]
@@ -40,7 +47,20 @@ namespace Segra.Backend.Windows.Display
         [DllImport("user32.dll")]
         private static extern int GetWindowTextLength(IntPtr hWnd);
 
+        [DllImport("shell32.dll")]
+        private static extern int SHQueryUserNotificationState(out int state);
+
+        [DllImport("user32.dll")]
+        private static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("dwmapi.dll")]
+        private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
+
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+        private const int DWMWA_CLOAKED = 14;
+
+        private const int QUNS_RUNNING_D3D_FULL_SCREEN = 3;
 
         private const int GWL_STYLE = -16;
         private const int GWL_EXSTYLE = -20;
@@ -63,7 +83,100 @@ namespace Segra.Backend.Windows.Display
             public int Height => Bottom - Top;
         }
 
-        public static bool GetWindowDimensionsByPreRecordingExeOrPid(out uint width, out uint height)
+        /// <summary>
+        /// True while a Direct3D app is in true exclusive fullscreen; borderless and fullscreen-optimized windows don't count.
+        /// </summary>
+        public static bool IsExclusiveFullscreenActive()
+        {
+            return SHQueryUserNotificationState(out int state) == 0 && state == QUNS_RUNNING_D3D_FULL_SCREEN;
+        }
+
+        /// <summary>
+        /// True when the executable's main window is minimized. False if no main window is found.
+        /// </summary>
+        public static bool IsExeWindowMinimized(string exeFileName)
+        {
+            try
+            {
+                foreach (var process in Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exeFileName)))
+                {
+                    using (process)
+                    {
+                        IntPtr hwnd = process.MainWindowHandle;
+                        if (hwnd != IntPtr.Zero)
+                            return IsIconic(hwnd);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to check window state for {exeFileName}: {ex.Message}");
+            }
+            return false;
+        }
+
+        public record RunningApp(string Exe, string Name, string Path, string? Icon);
+
+        /// <summary>
+        /// Apps with a visible top-level window, one per exe, sorted by name. Excludes Segra and Windows components.
+        /// </summary>
+        public static List<RunningApp> GetRunningApps()
+        {
+            var windows = new List<(uint Pid, string Title)>();
+            EnumWindows((hWnd, lParam) =>
+            {
+                if (!IsWindowVisible(hWnd) || GetWindow(hWnd, GW_OWNER) != IntPtr.Zero)
+                    return true;
+
+                int exStyle = GetWindowLong(hWnd, GWL_EXSTYLE);
+                if ((exStyle & (int)WS_EX_TOOLWINDOW) != 0 && (exStyle & (int)WS_EX_APPWINDOW) == 0)
+                    return true;
+
+                // Suspended UWP apps and windows on other virtual desktops are cloaked
+                if (DwmGetWindowAttribute(hWnd, DWMWA_CLOAKED, out int cloaked, sizeof(int)) == 0 && cloaked != 0)
+                    return true;
+
+                int titleLength = GetWindowTextLength(hWnd);
+                if (titleLength == 0)
+                    return true;
+
+                var title = new StringBuilder(titleLength + 1);
+                GetWindowText(hWnd, title, title.Capacity);
+                GetWindowThreadProcessId(hWnd, out uint pid);
+                windows.Add((pid, title.ToString()));
+                return true;
+            }, IntPtr.Zero);
+
+            string windowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            var apps = new Dictionary<string, RunningApp>(StringComparer.OrdinalIgnoreCase);
+            foreach (var (pid, title) in windows)
+            {
+                if (pid == Environment.ProcessId)
+                    continue;
+
+                string path = GameDetectionService.ResolvePathViaQueryFullProcessImageName((int)pid);
+                if (string.IsNullOrEmpty(path) || path.StartsWith(windowsDir + "\\", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                string exe = System.IO.Path.GetFileName(path);
+                if (apps.ContainsKey(exe))
+                    continue;
+
+                string? description = null;
+                try
+                {
+                    description = FileVersionInfo.GetVersionInfo(path).FileDescription?.Trim();
+                }
+                catch { }
+
+                string name = !string.IsNullOrEmpty(description) ? description : title;
+                apps[exe] = new RunningApp(exe, name, PathUtils.Normalize(path), IconUtils.GetExeIconDataUrl(path));
+            }
+
+            return apps.Values.OrderBy(a => a.Name, StringComparer.CurrentCultureIgnoreCase).ToList();
+        }
+
+        public static bool GetWindowDimensionsByPreRecordingExeOrPid(out uint width, out uint height, CancellationToken cancel)
         {
             width = 0;
             height = 0;
@@ -82,6 +195,9 @@ namespace Segra.Backend.Windows.Display
 
             for (int attempt = 1; attempt <= maxAttempts; attempt++)
             {
+                if (cancel.IsCancellationRequested)
+                    return false;
+
                 PreRecording? preRecording = AppState.Instance.PreRecording;
 
                 if (preRecording == null)
@@ -107,17 +223,32 @@ namespace Segra.Backend.Windows.Display
 
                 if (targetWindow != IntPtr.Zero)
                 {
-                    return GetWindowDimensionsByWindowHandle(targetWindow, executableFileName, attempt, out width, out height);
+                    TrackPreRecordingWindowPid(targetWindow);
+                    return GetWindowDimensionsByWindowHandle(targetWindow, executableFileName, attempt, cancel, out width, out height);
                 }
 
                 if (attempt < maxAttempts)
                 {
-                    Thread.Sleep(delayMs);
+                    cancel.WaitHandle.WaitOne(delayMs);
                 }
             }
 
             Log.Warning($"Could not find window for executable after {maxAttempts} seconds: {AppState.Instance.PreRecording?.Exe}");
             return false;
+        }
+
+        // The exe may relaunch under a new PID (launcher/anti-cheat chain); keep the tracked PID on the real one.
+        private static void TrackPreRecordingWindowPid(IntPtr windowHandle)
+        {
+            PreRecording? preRecording = AppState.Instance.PreRecording;
+            if (preRecording == null) return;
+
+            GetWindowThreadProcessId(windowHandle, out uint windowProcessId);
+            if (windowProcessId != 0 && preRecording.Pid != (int)windowProcessId)
+            {
+                Log.Information($"Pre-recording window belongs to PID {windowProcessId}, not the originally tracked PID {preRecording.Pid}; updating tracked PID.");
+                preRecording.Pid = (int)windowProcessId;
+            }
         }
 
         /// <summary>
@@ -127,9 +258,9 @@ namespace Segra.Backend.Windows.Display
         /// hands off to the real game exe mid-wait, and the wait stops early if the pending recording
         /// is cancelled (e.g. the game closes during launch).
         /// </summary>
-        public static IntPtr TryGetPreRecordingWindowHandle(int maxAttempts = 3, int delayMs = 100)
+        public static IntPtr TryGetPreRecordingWindowHandle(int maxAttempts = 3, int delayMs = 100, CancellationToken cancel = default)
         {
-            for (int attempt = 1; attempt <= maxAttempts; attempt++)
+            for (int attempt = 1; attempt <= maxAttempts && !cancel.IsCancellationRequested; attempt++)
             {
                 string? exe = AppState.Instance.PreRecording?.Exe;
                 if (string.IsNullOrEmpty(exe))
@@ -139,7 +270,7 @@ namespace Segra.Backend.Windows.Display
                 if (hwnd != IntPtr.Zero)
                     return hwnd;
                 if (attempt < maxAttempts)
-                    Thread.Sleep(delayMs);
+                    cancel.WaitHandle.WaitOne(delayMs);
             }
             return IntPtr.Zero;
         }
@@ -408,6 +539,15 @@ namespace Segra.Backend.Windows.Display
                 return false;
             }
 
+            // Must not be a console window, which reports the attached process as its owner
+            StringBuilder className = new(256);
+            GetClassName(hWnd, className, className.Capacity);
+            if (className.ToString() == "ConsoleWindowClass")
+            {
+                if (logReason) Log.Information($"  Rejected: console window");
+                return false;
+            }
+
             return true;
         }
 
@@ -473,7 +613,77 @@ namespace Segra.Backend.Windows.Display
             return false;
         }
 
-        private static bool GetWindowDimensionsByWindowHandle(IntPtr windowHandle, string? executableFileName, int windowHandleAttempts, out uint width, out uint height)
+        private const int StillWindowMaxChecks = 150;
+        private const int RequiredMotionTicks = 3;
+
+        // Client area pixels (BGRA), or null when the window can't be read or is a single flat color
+        private static byte[]? CaptureWindowPixels(IntPtr windowHandle, int width, int height)
+        {
+            try
+            {
+                using var bitmap = new Bitmap(width, height, PixelFormat.Format32bppRgb);
+                using (var graphics = Graphics.FromImage(bitmap))
+                {
+                    IntPtr hdc = graphics.GetHdc();
+                    bool printed = PrintWindow(windowHandle, hdc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+                    graphics.ReleaseHdc(hdc);
+                    if (!printed) return null;
+                }
+
+                var data = bitmap.LockBits(new Rectangle(0, 0, width, height), ImageLockMode.ReadOnly, PixelFormat.Format32bppRgb);
+                byte[] pixels = new byte[data.Stride * height];
+                Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
+                bitmap.UnlockBits(data);
+
+                for (int i = 4; i < pixels.Length; i += 4)
+                {
+                    if (pixels[i] != pixels[0] || pixels[i + 1] != pixels[1] || pixels[i + 2] != pixels[2])
+                        return pixels;
+                }
+                return null;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to capture window pixels: {ex.Message}");
+                return null;
+            }
+        }
+
+        // Splits the frame into an 8x8 grid and reports motion only when a quarter of the cells changed,
+        // so a spinner, progress bar or rotating tip on a splash screen still counts as a still image
+        private static bool FramesDiffer(byte[] previous, byte[] current, int width, int height)
+        {
+            const int grid = 8;
+            const int channelTolerance = 16;
+            int cellWidth = width / grid;
+            int cellHeight = height / grid;
+            if (cellWidth == 0 || cellHeight == 0) return true;
+
+            int changedCells = 0;
+            for (int cellY = 0; cellY < grid; cellY++)
+            {
+                for (int cellX = 0; cellX < grid; cellX++)
+                {
+                    int changedPixels = 0;
+                    for (int y = cellY * cellHeight; y < (cellY + 1) * cellHeight; y++)
+                    {
+                        int i = (y * width + cellX * cellWidth) * 4;
+                        for (int x = 0; x < cellWidth; x++, i += 4)
+                        {
+                            if (Math.Abs(current[i] - previous[i]) > channelTolerance
+                                || Math.Abs(current[i + 1] - previous[i + 1]) > channelTolerance
+                                || Math.Abs(current[i + 2] - previous[i + 2]) > channelTolerance)
+                                changedPixels++;
+                        }
+                    }
+                    if (changedPixels > cellWidth * cellHeight / 20)
+                        changedCells++;
+                }
+            }
+            return changedCells >= grid * grid / 4;
+        }
+
+        private static bool GetWindowDimensionsByWindowHandle(IntPtr windowHandle, string? executableFileName, int windowHandleAttempts, CancellationToken cancel, out uint width, out uint height)
         {
             width = 0;
             height = 0;
@@ -483,6 +693,9 @@ namespace Segra.Backend.Windows.Display
             uint? lastHeight = null;
             int stabilityChecks = 0;
             int requiredStabilityChecks = 0;
+            byte[]? lastFrame = null;
+            int motionTicks = 0;
+            bool stillWaitLogged = false;
 
             // If the owning process has been running for a while, the window is unlikely to still be
             // resizing (loading splashes, intro cinematics, etc) so we can confirm with far fewer
@@ -491,6 +704,9 @@ namespace Segra.Backend.Windows.Display
 
             while (stableWindowDimensionsAttempt < maxStableWindowDimensionsAttempts)
             {
+                if (cancel.IsCancellationRequested)
+                    return false;
+
                 stableWindowDimensionsAttempt += 1;
 
                 // A launcher (e.g. BattlEye) can hand off to the real game exe mid-wait,
@@ -531,9 +747,10 @@ namespace Segra.Backend.Windows.Display
                     windowHandle = TryFindWindow(executableFileName, stableWindowDimensionsAttempt);
                     if (windowHandle == IntPtr.Zero)
                     {
-                        Thread.Sleep(1000);
+                        cancel.WaitHandle.WaitOne(1000);
                         continue;
                     }
+                    TrackPreRecordingWindowPid(windowHandle);
                     processStartedLongAgo = ProcessStartedLongAgo(windowHandle);
                 }
 
@@ -546,60 +763,35 @@ namespace Segra.Backend.Windows.Display
                     if (targetWindow != IntPtr.Zero)
                     {
                         windowHandle = targetWindow;
+                        TrackPreRecordingWindowPid(windowHandle);
                     }
                     else if (stableWindowDimensionsAttempt >= maxStableWindowDimensionsAttempts)
                     {
                         Log.Warning($"Failed to find window for executable {executableFileName} after {maxStableWindowDimensionsAttempts} attempts");
                         return false;
                     }
-                    Thread.Sleep(1000);
+                    cancel.WaitHandle.WaitOne(1000);
                     continue;
                 }
 
-                // Get logical dimensions from client rect
-                int logicalWidth = rect.Width;
-                int logicalHeight = rect.Height;
-
-                // Get DPI for this specific window and convert to physical pixels
-                try
-                {
-                    uint dpi = GetDpiForWindow(windowHandle);
-                    if (dpi > 0)
-                    {
-                        double scale = dpi / 96.0;
-                        width = (uint)Math.Round(logicalWidth * scale);
-                        height = (uint)Math.Round(logicalHeight * scale);
-                    }
-                    else
-                    {
-                        // Fallback to logical dimensions if DPI is 0
-                        width = (uint)logicalWidth;
-                        height = (uint)logicalHeight;
-                    }
-                }
-                catch
-                {
-                    // Fallback to logical dimensions on error
-                    width = (uint)logicalWidth;
-                    height = (uint)logicalHeight;
-                }
+                // Segra is per-monitor DPI aware, so this is already the window's size in physical pixels
+                width = (uint)rect.Width;
+                height = (uint)rect.Height;
 
                 // Check if dimensions match a display (fullscreen) - needs fewer stability checks.
                 // Allow a small pixel tolerance so off-by-one dimensions (e.g. 2560x1441 vs 2560x1440) still count.
-                // The logical comparison catches apps whose per-window DPI inflates the physical-pixel dims
-                // away from the monitor's physical resolution even when the game renders edge-to-edge.
                 SettingsService.GetPrimaryMonitorResolution(out uint monitorWidth, out uint monitorHeight);
                 const int fullscreenTolerance = 4;
-                var monitorBounds = Screen.PrimaryScreen?.Bounds;
-                bool isFullscreen =
-                    (Math.Abs((int)width - (int)monitorWidth) <= fullscreenTolerance
-                        && Math.Abs((int)height - (int)monitorHeight) <= fullscreenTolerance)
-                    || (monitorBounds.HasValue
-                        && Math.Abs(logicalWidth - monitorBounds.Value.Width) <= fullscreenTolerance
-                        && Math.Abs(logicalHeight - monitorBounds.Value.Height) <= fullscreenTolerance);
+                bool isFullscreen = Math.Abs((int)width - (int)monitorWidth) <= fullscreenTolerance
+                    && Math.Abs((int)height - (int)monitorHeight) <= fullscreenTolerance;
 
                 // Skip waiting on a standard aspect ratio unless the process just started (splash screen risk).
                 bool isStandardAspectRatio = IsStandardAspectRatio(width, height);
+
+                // A small odd-shaped window that never animates is treated as a splash screen and waited out
+                bool checkForStillImage = !isStandardAspectRatio && !processStartedLongAgo
+                    && width < monitorWidth / 2 && height < monitorHeight / 2;
+
                 if (isStandardAspectRatio && stableWindowDimensionsAttempt == 1 && windowHandleAttempts == 1
                     && (processStartedLongAgo || isFullscreen))
                 {
@@ -616,6 +808,28 @@ namespace Segra.Backend.Windows.Display
                             // Dimensions are stable, increment stability counter
                             stabilityChecks++;
 
+                            // A failed capture counts as motion so the window is accepted as before
+                            bool looksStill = false;
+                            if (checkForStillImage && motionTicks < RequiredMotionTicks)
+                            {
+                                byte[]? frame = CaptureWindowPixels(windowHandle, (int)width, (int)height);
+                                if (frame == null || lastFrame == null || frame.Length != lastFrame.Length)
+                                    motionTicks = RequiredMotionTicks;
+                                else if (FramesDiffer(lastFrame, frame, (int)width, (int)height))
+                                    motionTicks++;
+                                lastFrame = frame;
+                                looksStill = motionTicks < RequiredMotionTicks && stabilityChecks < StillWindowMaxChecks;
+                            }
+
+                            if (stabilityChecks >= requiredStabilityChecks && looksStill)
+                            {
+                                if (!stillWaitLogged)
+                                    Log.Information($"Window at {width}x{height} shows a still image (likely a splash screen), waiting for it to change...");
+                                stillWaitLogged = true;
+                                cancel.WaitHandle.WaitOne(1000);
+                                continue;
+                            }
+
                             if (stabilityChecks >= requiredStabilityChecks)
                             {
                                 Log.Information($"Retrieved stable window dimensions: {width}x{height} after {stabilityChecks} checks");
@@ -623,7 +837,7 @@ namespace Segra.Backend.Windows.Display
                             }
 
                             Log.Information($"Window dimensions stable at {width}x{height}, check {stabilityChecks}/{requiredStabilityChecks}");
-                            Thread.Sleep(1000);
+                            cancel.WaitHandle.WaitOne(1000);
                         }
                         else
                         {
@@ -631,6 +845,9 @@ namespace Segra.Backend.Windows.Display
                             Log.Information($"Window dimensions changed from {lastWidth}x{lastHeight} to {width}x{height}, resetting stability timer...");
                             lastWidth = width;
                             lastHeight = height;
+                            lastFrame = checkForStillImage ? CaptureWindowPixels(windowHandle, (int)width, (int)height) : null;
+                            motionTicks = 0;
+                            stillWaitLogged = false;
 
                             // Low-res windows (height <= 480) need more checks - they often
                             // briefly match a standard ratio while still loading/resizing
@@ -638,9 +855,10 @@ namespace Segra.Backend.Windows.Display
                             requiredStabilityChecks = (isFullscreen || processStartedLongAgo)
                                 ? 5
                                 : isStandardAspectRatio ? standardRatioChecks : 30;
+                            maxStableWindowDimensionsAttempts = Math.Clamp(stableWindowDimensionsAttempt + (checkForStillImage ? StillWindowMaxChecks : requiredStabilityChecks) + 1, maxStableWindowDimensionsAttempts, 300);
                             stabilityChecks = 0;
 
-                            Thread.Sleep(1000);
+                            cancel.WaitHandle.WaitOne(1000);
                         }
                     }
                     else
@@ -652,6 +870,7 @@ namespace Segra.Backend.Windows.Display
                         requiredStabilityChecks = (isFullscreen || processStartedLongAgo)
                             ? 5
                             : isStandardAspectRatio ? standardRatioChecks : 30;
+                        maxStableWindowDimensionsAttempts = Math.Clamp(stableWindowDimensionsAttempt + (checkForStillImage ? StillWindowMaxChecks : requiredStabilityChecks) + 1, maxStableWindowDimensionsAttempts, 300);
                         stabilityChecks = 0;
 
                         string aspectRatioNote = isStandardAspectRatio ? "standard aspect ratio" : "non-standard aspect ratio";
@@ -660,7 +879,10 @@ namespace Segra.Backend.Windows.Display
 
                         lastWidth = width;
                         lastHeight = height;
-                        Thread.Sleep(1000);
+                        lastFrame = checkForStillImage ? CaptureWindowPixels(windowHandle, (int)width, (int)height) : null;
+                        motionTicks = 0;
+                        stillWaitLogged = false;
+                        cancel.WaitHandle.WaitOne(1000);
                     }
                 }
                 else
@@ -669,7 +891,7 @@ namespace Segra.Backend.Windows.Display
                     {
                         Log.Information($"Window dimensions are {width}x{height}, waiting for valid size...");
                     }
-                    Thread.Sleep(1000);
+                    cancel.WaitHandle.WaitOne(1000);
                 }
             }
 

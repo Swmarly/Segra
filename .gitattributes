@@ -1,7 +1,7 @@
 ###############################################################################
 # Set default behavior to automatically normalize line endings.
 ###############################################################################
-* text=auto
+* text=auto eol=lf
 ###############################################################################
 # Set default behavior for command prompt diff.
 #
@@ -57,3 +57,15 @@
 #*.PDF   diff=astextplain
 #*.rtf   diff=astextplain
 #*.RTF   diff=astextplain
+
+# Visual Studio rewrites the solution file with CRLF.
+*.sln text eol=crlf
+
+# Shell scripts and Linux .deb packaging must stay LF (they run on Linux / inside the package).
+*.sh text eol=lf
+packaging/linux/postinst text eol=lf
+packaging/linux/postrm text eol=lf
+packaging/linux/segra.desktop text eol=lf
+packaging/linux/control.in text eol=lf
+# The apt signing key is binary; never line-ending-normalize it.
+packaging/linux/segra-archive-keyring.gpg binary

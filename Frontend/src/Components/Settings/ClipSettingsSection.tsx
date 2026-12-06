@@ -9,6 +9,7 @@ import {
 } from '../../Models/types';
 import { sendMessageToBackend } from '../../Utils/MessageUtils';
 import { useAppState } from '../../Context/AppStateContext';
+import HevcExtensionWarning from '../HevcExtensionWarning';
 
 interface ClipSettingsSectionProps {
   settings: SettingsType;
@@ -80,14 +81,6 @@ export default function ClipSettingsSection({
           { value: 'slow', label: 'Slow' },
           { value: 'medium', label: 'Medium' },
           { value: 'fast', label: 'Fast' },
-          { value: 'hp', label: 'High Performance' },
-          { value: 'hq', label: 'High Quality' },
-          { value: 'bd', label: 'Blu-ray Disk' },
-          { value: 'll', label: 'Low Latency' },
-          { value: 'llhq', label: 'Low Latency High Quality' },
-          { value: 'llhp', label: 'Low Latency High Performance' },
-          { value: 'lossless', label: 'Lossless' },
-          { value: 'losslesshp', label: 'Lossless High Performance' },
         ];
       case GpuVendor.AMD:
         return [
@@ -112,7 +105,7 @@ export default function ClipSettingsSection({
   };
 
   return (
-    <div className="p-4 bg-base-300 rounded-lg shadow-md border border-custom">
+    <div className="p-4 bg-base-300 rounded-lg shadow-md border border-base-400">
       <h2 className="text-xl font-semibold mb-4">Clip Settings</h2>
 
       {/* Quality Preset Selector */}
@@ -125,7 +118,7 @@ export default function ClipSettingsSection({
             onClick={() => handlePresetChange('low')}
           >
             <div className="text-sm font-semibold">Low Quality</div>
-            <div className="text-xs text-base-content text-opacity-70 mt-1">Fast • 30fps</div>
+            <div className="text-xs opacity-70 mt-1">Fast • 30fps</div>
           </div>
           <div
             className={`bg-base-200 p-3 rounded-lg flex flex-col items-center justify-center transition-all transition-200 border cursor-pointer hover:bg-base-300 ${
@@ -134,7 +127,7 @@ export default function ClipSettingsSection({
             onClick={() => handlePresetChange('standard')}
           >
             <div className="text-sm font-semibold">Standard</div>
-            <div className="text-xs text-base-content text-opacity-70 mt-1">Balanced • 60fps</div>
+            <div className="text-xs opacity-70 mt-1">Balanced • 60fps</div>
           </div>
           <div
             className={`bg-base-200 p-3 rounded-lg flex flex-col items-center justify-center transition-all transition-200 border cursor-pointer hover:bg-base-300 ${
@@ -143,7 +136,7 @@ export default function ClipSettingsSection({
             onClick={() => handlePresetChange('high')}
           >
             <div className="text-sm font-semibold">High Quality</div>
-            <div className="text-xs text-base-content text-opacity-70 mt-1">Quality • 60fps</div>
+            <div className="text-xs opacity-70 mt-1">Quality • 60fps</div>
           </div>
           <div
             className={`bg-base-200 p-3 rounded-lg flex flex-col items-center justify-center transition-all transition-200 border cursor-pointer hover:bg-base-300 ${
@@ -152,13 +145,13 @@ export default function ClipSettingsSection({
             onClick={() => handlePresetChange('custom')}
           >
             <div className="text-sm font-semibold">Custom</div>
-            <div className="text-xs text-base-content text-opacity-70 mt-1">Manual config</div>
+            <div className="text-xs opacity-70 mt-1">Manual config</div>
           </div>
         </div>
       </div>
 
       {/* Advanced Settings - Only show when Custom preset is selected */}
-      <AnimatePresence>
+      <AnimatePresence initial={false}>
         {settings.clipQualityPreset === 'custom' && (
           <motion.div
             initial={{ opacity: 0, height: 0 }}
@@ -227,7 +220,8 @@ export default function ClipSettingsSection({
               {settings.clipEncoder === 'cpu' ? (
                 <div className="form-control">
                   <label className="label">
-                    <span className="label-text text-base-content">Quality (CRF)</span>
+                    <span className="label-text text-base-content">Quality</span>
+                    <span className="text-xs opacity-60">CRF</span>
                   </label>
                   <DropdownSelect
                     items={[
@@ -251,16 +245,13 @@ export default function ClipSettingsSection({
               ) : (
                 <div className="form-control">
                   <label className="label">
-                    <span className="label-text text-base-content">
-                      Quality (
-                      {appState.gpuVendor === GpuVendor.Nvidia
-                        ? 'CQ'
-                        : appState.gpuVendor === GpuVendor.AMD
-                          ? 'QP'
-                          : appState.gpuVendor === GpuVendor.Intel
-                            ? 'ICQ'
-                            : 'CQ'}
-                      )
+                    <span className="label-text text-base-content">Quality</span>
+                    <span className="text-xs opacity-60">
+                      {appState.gpuVendor === GpuVendor.AMD
+                        ? 'QP'
+                        : appState.gpuVendor === GpuVendor.Intel
+                          ? 'ICQ'
+                          : 'CQ'}
                     </span>
                   </label>
                   <DropdownSelect
@@ -310,7 +301,7 @@ export default function ClipSettingsSection({
                         ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7'].includes(settings.clipPreset)
                       ) {
                         // Switching from AV1 to H.264/H.265, set default preset
-                        updates.clipPreset = 'hq' as ClipPreset;
+                        updates.clipPreset = 'medium' as ClipPreset;
                       }
                     }
 
@@ -323,7 +314,7 @@ export default function ClipSettingsSection({
               {/* FPS */}
               <div className="form-control">
                 <label className="label">
-                  <span className="label-text text-base-content">FPS</span>
+                  <span className="label-text text-base-content">Frame Rate</span>
                 </label>
                 <DropdownSelect
                   items={[
@@ -381,20 +372,25 @@ export default function ClipSettingsSection({
         )}
       </AnimatePresence>
 
+      {settings.clipCodec === 'h265' && <HevcExtensionWarning className="mt-3" />}
+
       {/* Keep Separate Audio Tracks */}
       {settings.enableSeparateAudioTracks && (
-        <div className="flex items-center mt-4">
-          <label className="flex items-center gap-2">
-            <input
-              type="checkbox"
-              name="clipKeepSeparateAudioTracks"
-              checked={settings.clipKeepSeparateAudioTracks}
-              onChange={(e) => updateSettings({ clipKeepSeparateAudioTracks: e.target.checked })}
-              className="checkbox checkbox-primary checkbox-sm"
-            />
-            <span className="cursor-pointer">Keep Audio Tracks Separated</span>
-          </label>
-        </div>
+        <label className="flex items-center gap-3 cursor-pointer p-3 bg-base-200 rounded-lg border border-base-400 mt-4">
+          <input
+            type="checkbox"
+            name="clipKeepSeparateAudioTracks"
+            checked={settings.clipKeepSeparateAudioTracks}
+            onChange={(e) => updateSettings({ clipKeepSeparateAudioTracks: e.target.checked })}
+            className="checkbox checkbox-primary checkbox-sm"
+          />
+          <div>
+            <div className="font-semibold">Keep Audio Tracks Separated</div>
+            <div className="text-sm opacity-70 mt-0.5">
+              Clips keep each audio source on its own track instead of only the full mix.
+            </div>
+          </div>
+        </label>
       )}
     </div>
   );

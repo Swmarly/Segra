@@ -38,6 +38,8 @@ const mergeSettingsWithDefaults = (value: Partial<Settings>): Settings => {
     ...initialSettings,
     ...value,
     gameIntegrations: {
+      ...initialSettings.gameIntegrations,
+      ...gameIntegrations,
       counterStrike2: {
         ...initialSettings.gameIntegrations.counterStrike2,
         ...gameIntegrations.counterStrike2,

@@ -1,9 +1,11 @@
 using Serilog;
 using ObsKit.NET;
+using ObsKit.NET.Video;
 using ObsKit.NET.Scenes;
 using Segra.Backend.App;
 using ObsKit.NET.Outputs;
 using ObsKit.NET.Sources;
+using ObsKit.NET.Signals;
 using Segra.Backend.Core;
 using System.Diagnostics;
 using ObsKit.NET.Encoders;
@@ -22,16 +24,15 @@ using System.Text.RegularExpressions;
 using static Segra.Backend.App.MessageService;
 using static Segra.Backend.Shared.GeneralUtils;
 #if WINDOWS
+using System.Runtime.InteropServices;
 using Segra.Backend.Windows.Display;
+using Segra.Backend.Games.SteamTimeline;
 #endif
 
 namespace Segra.Backend.Recorder
 {
     public static partial class OBSService
     {
-        private const string BundledOBSVersion = "32.1.2";
-        private const string BundledOBSZipRelativePath = @"Obs\OBS 32.1.2.zip";
-        private static readonly TimeSpan OBSInitializeTimeout = TimeSpan.FromSeconds(45);
         private const uint OBS_SOURCE_FLAG_FORCE_MONO = 1u << 1; // from obs.h
 
         [GeneratedRegex(@"BufferDesc\.Width:\s*(\d+)")]
@@ -49,20 +50,52 @@ namespace Segra.Backend.Recorder
 
         private static Scene? _mainScene;
         private static SceneItem? _gameCaptureItem;
+        private static SceneItem? _windowCaptureItem;
         private static SceneItem? _displayItem;
 
         private static RecordingOutput? _output;
         private static ReplayBuffer? _bufferOutput;
+        // Set when the session output can start a new file mid-recording (see SplitRecordingFile)
+        private static volatile bool _canSplitRecording;
+        private static SignalConnection? _fileChangedConnection;
+
+        // Set while the always-on display buffer owns the outputs; holds what its saves are tagged with.
+        // The key is the configuration it was last started with (see SyncAlwaysOnBuffer).
+        private static volatile Recording? _alwaysOnBuffer;
+        private static volatile string? _alwaysOnBufferKey;
+        private static volatile bool _isExiting;
+#if !WINDOWS
+        private static volatile bool _portalFailed;
+#endif
+
+        private static CancellationTokenSource _userStop = new();
+
+        public static bool IsAlwaysOnBufferActive => _alwaysOnBuffer != null;
 
         public static GameCapture? GameCaptureSource { get; set; }
         private static Source? _displaySource;
+        private static int _displayMonitorIndex = -1;
+        // Game recordings follow the game's monitor; the selected display is for manual recordings
+        private static bool _displayFollowsGame;
+
+        // Video fallback for games the graphics hook can't attach to
+        private static WindowCapture? _windowCaptureSource;
+        private static SignalConnection? _windowHookedConnection;
+        private static SignalConnection? _windowUnhookedConnection;
+        private static bool _isWindowCaptureHooked;
+        private static string? _captureWindowSpec;
+        private static readonly object _fallbackCaptureLock = new();
+
+        // Game process audio, independent of which video source is live
+        private static ApplicationAudioCapture? _gameAudioSource;
         private static readonly List<AudioInputCapture> _micSources = [];
         private static readonly List<AudioOutputCapture> _desktopSources = [];
-        private static readonly List<(DeviceSetting Setting, Source Source)> _processAudioSources = [];
         private static readonly List<(string Name, string Window, Source Source)> _voiceChatSources = [];
+        private static readonly List<(string Name, Source Source)> _appAudioSources = [];
 
         // Mixer mask of the shared "Voice Chat" track, so sources created mid-recording land on the same track
         private static uint _voiceChatMixerMask = 1u << 0;
+        private static AudioOutputMode _recordingAudioOutputMode;
 
         private static readonly (string Name, string Window)[] VoiceChatApps =
         [
@@ -80,8 +113,22 @@ namespace Segra.Backend.Recorder
         private static string? _hookedExecutableFileName;
         private static System.Threading.Timer? _gameCaptureHookTimeoutTimer = null;
         private const int FastHookWindowMs = 5000;
+        // NVENC, AMF, QSV and VAAPI can't encode H.264 wider than this
+        private const uint MaxHardwareH264Width = 4096;
         private const int HookWaitMs = 2000;
         private static bool _isStillHookedAfterUnhook = false;
+        private static DateTime _lastDeviceRebuildUtc = DateTime.MinValue;
+        private static int _deviceRemovedCheckPending;
+
+        // WGC can't capture exclusive fullscreen or minimized windows, so poll for both while window capture is the fallback
+        private static System.Threading.Timer? _captureFallbackTimer = null;
+        private const int CaptureFallbackCheckIntervalMs = 1000;
+        // Blocking is immediate; unblocking waits this many consecutive clean checks, because a restored
+        // exclusive-fullscreen game (or an overlay popping up) reads as windowed for a moment
+        private const int WindowCaptureUnblockChecks = 3;
+        private static bool _isWindowCaptureBlocked = false;
+        private static string? _windowCaptureBlockReason;
+        private static int _windowCaptureClearChecks;
 
         // Periodic low-disk-space monitor while recording
         private static System.Threading.Timer? _diskSpaceMonitorTimer = null;
@@ -89,17 +136,41 @@ namespace Segra.Backend.Recorder
         // Quality-based rate controls (CRF/CQP) have no bitrate cap, so assume a high worst case when sizing headroom
         private const int QualityModeAssumedMbps = 150;
 
+#if WINDOWS
+        private static int _obsCheckPending;
+        private static DateTime _gameCaptureAddedAt;
+        private const int ObsCheckDelayMs = 2000;
+#endif
+
+        private static int _freeingDiskSpace;
         private static bool _isStoppingOrStopped = false;
+        private static ObsBoundsType _captureBoundsType = ObsBoundsType.ScaleInner;
         private static uint _currentBaseWidth;
         private static uint _currentBaseHeight;
         private static uint _currentOutputWidth;
         private static uint _currentOutputHeight;
+
+        // libobs renders a frame at this rate even while nothing records
+        private const uint IdleCanvasWidth = 64;
+        private const uint IdleCanvasHeight = 36;
+        private const uint IdleFps = 2;
+        // On the idle canvas with nothing destroyed since its flush
+        private static bool _videoIdle = true;
 
         // HDR state for the current recording. Decided once at StartRecording from the captured
         // display's HDR mode, because the OBS canvas color space cannot change while an output is
         // active. Both the display-capture fallback and the game capture inherit this canvas.
         private static bool _isHdrRecording = false;
         private static string? _hdrEncoderId = null;
+        // HDR encoders that failed to start (e.g. no 10-bit support). Guarded by _recorderLock.
+        private static readonly HashSet<string> _hdrStartFailedEncoders = new(StringComparer.OrdinalIgnoreCase);
+#if WINDOWS
+        private static bool _isHdrDisplay = false;
+
+        private static readonly ManualResetEventSlim _colorSpaceChecked = new(true);
+        private const int ColorSpaceCheckWaitMs = 3000;
+#endif
+        private static readonly object _colorSpaceCheckLock = new();
 
         // When the connected displays disagree on HDR, an auto-started game's HDR decision depends on
         // which monitor the game opens on. The game's window doesn't exist the instant the process is
@@ -143,8 +214,11 @@ namespace Segra.Backend.Recorder
         /// Uses the built-in IsHooked property from OBSKit.NET.
         /// </summary>
         private static bool IsGameCaptureHooked => GameCaptureSource?.IsHooked ?? false;
+        private static bool IsUsingWindowCapture =>
+            !IsGameCaptureHooked && _windowCaptureItem != null && _isWindowCaptureHooked && !_isWindowCaptureBlocked;
 
-        private static readonly SemaphoreSlim _stopRecordingSemaphore = new(1, 1);
+        private static readonly SemaphoreSlim _recorderLock = new(1, 1);
+        private static readonly SemaphoreSlim _finishLock = new(1, 1);
 
         // Log processing queue - prevents OBS thread from blocking on log operations
         private static readonly Channel<(int level, string message)> _logChannel =
@@ -153,6 +227,24 @@ namespace Segra.Backend.Recorder
                 SingleReader = true,
                 SingleWriter = false
             });
+
+        // The always-on buffer, or a recording in a buffer mode, has a replay to save.
+        public static bool CanSaveReplay
+        {
+            get
+            {
+                var mode = ActiveEffectiveSettings?.RecordingMode ?? Settings.Instance.RecordingMode;
+                return IsAlwaysOnBufferActive || (AppState.Instance.Recording != null && (mode == RecordingMode.Buffer || mode == RecordingMode.Hybrid));
+            }
+        }
+
+        // Saves with immediate feedback (sound + the app's shockwave); "ReplayBufferSaved" follows once OBS has written the file.
+        public static void SaveReplayWithFeedback()
+        {
+            _ = SendFrontendMessage("ReplayBufferSaveStarted", new { });
+            _ = Task.Run(SaveReplayBuffer);
+            _ = Task.Run(() => PlatformServices.Sound.Play(Properties.Resources.bookmark, Settings.Instance.SoundEffectsVolume));
+        }
 
         public static async Task<bool> SaveReplayBuffer()
         {
@@ -168,14 +260,15 @@ namespace Segra.Backend.Recorder
                     return false;
                 }
 
-                string? exePath = AppState.Instance.Recording?.ExePath;
+                var recording = AppState.Instance.Recording ?? _alwaysOnBuffer;
+                string? exePath = recording?.ExePath;
                 var request = new ReplaySaveRequest
                 {
-                    Game = AppState.Instance.Recording?.Game ?? "Unknown",
+                    Game = recording?.Game ?? "Unknown",
                     IgdbId = !string.IsNullOrEmpty(exePath) ? GameUtils.GetIgdbIdFromExePath(exePath) : null,
                     ExePath = exePath,
-                    AudioTrackNames = AppState.Instance.Recording?.AudioTrackNames,
-                    AudioTrackTypes = AppState.Instance.Recording?.AudioTrackTypes
+                    AudioTrackNames = recording?.AudioTrackNames,
+                    AudioTrackTypes = recording?.AudioTrackTypes
                 };
 
                 lock (_replaySaveLock)
@@ -191,6 +284,8 @@ namespace Segra.Backend.Recorder
                 }
 
                 Log.Information("Attempting to save replay buffer...");
+                // The saved replay ends at this moment
+                DateTime requestedAt = DateTime.Now;
                 try
                 {
                     _bufferOutput.Save();
@@ -200,11 +295,14 @@ namespace Segra.Backend.Recorder
                     Log.Warning($"Failed to save replay buffer: {ex.Message}");
                     return false;
                 }
+                Task<string?>? webcamSave = BeginWebcamReplaySave();
 
                 string? savedPath = await WaitForReplaySavedAsync(request);
+                string? webcamPath = await EndWebcamReplaySave(webcamSave);
 
                 if (string.IsNullOrEmpty(savedPath))
                 {
+                    ContentService.DeleteWebcamFile(webcamPath);
                     string reason = request.FailureReason ?? "OBS did not confirm the replay was written. See the logs for details.";
                     Log.Error($"Replay buffer save failed: {reason}");
                     await MessageService.ShowModal("Replay Save Failed", reason, "error");
@@ -219,20 +317,26 @@ namespace Segra.Backend.Recorder
 
                 // Ensure file is fully written to disk/network before thumbnail generation
                 await EnsureFileReady(savedPath);
+                WebcamLayer? webcam = await FinishWebcamLayer(recording?.Webcam, webcamPath, savedPath);
 
                 // Create metadata for the buffer recording
-                string? bufferId = await ContentService.CreateMetadataFile(savedPath, Content.ContentType.Buffer, request.Game, igdbId: request.IgdbId, audioTrackNames: request.AudioTrackNames, audioTrackTypes: request.AudioTrackTypes, gameExePath: request.ExePath);
+                string? bufferId = await ContentService.CreateMetadataFile(savedPath, Content.ContentType.Buffer, request.Game, igdbId: request.IgdbId, audioTrackNames: request.AudioTrackNames, audioTrackTypes: request.AudioTrackTypes, gameExePath: request.ExePath, webcam: webcam);
+                if (bufferId == null)
+                    ContentService.DeleteWebcamFile(webcam?.FilePath);
                 await ContentService.CreateThumbnail(savedPath, Content.ContentType.Buffer, bufferId);
                 await ContentService.CreateWaveformFile(savedPath, Content.ContentType.Buffer, bufferId);
 
                 // Reload content list to include the new buffer file
                 await SettingsService.LoadContentFromFolderIntoState(true);
 
+                if (bufferId != null && recording != null)
+                    await AddReplayBookmarks(recording, bufferId, requestedAt);
+
                 Log.Information("Replay buffer save process completed successfully");
 
-                // Restart replay buffer so subsequent saves only include new footage, unless a
-                // recording stop began while the save was completing.
-                if (!_isStoppingOrStopped)
+                // Restart replay buffer so subsequent saves only include new footage, unless the
+                // user turned clearing off or a recording stop began while the save was completing.
+                if (!_isStoppingOrStopped && Settings.Instance.ClearReplayBufferAfterSave)
                     await ResetReplayBuffer();
 
                 return true;
@@ -242,6 +346,36 @@ namespace Segra.Backend.Recorder
                 lock (_replaySaveLock)
                     _activeReplaySave = null;
                 _replaySaveSemaphore.Release();
+            }
+        }
+
+        /// <summary>
+        /// Copies the recording's bookmarks that fall inside a saved replay into it, including
+        /// ones integrations add later (e.g. Rainbow Six Siege after the round ends).
+        /// </summary>
+        private static async Task AddReplayBookmarks(Recording recording, string contentId, DateTime endedAt)
+        {
+            try
+            {
+                var content = AppState.Instance.Content.FirstOrDefault(c => c.Id == contentId);
+                if (content == null)
+                    return;
+
+                TimeSpan duration = content.Duration;
+                DateTime startedAt = endedAt - duration;
+
+                List<Bookmark> InReplay(IEnumerable<Bookmark> bookmarks) => bookmarks
+                    .Select(b => new Bookmark { Id = b.Id, Type = b.Type, Subtype = b.Subtype, Time = recording.StartTime + b.Time - startedAt })
+                    .Where(b => b.Time >= TimeSpan.Zero && b.Time <= duration)
+                    .ToList();
+
+                // Subscribe before taking the snapshot so none fall in between; duplicates are skipped by id
+                recording.BookmarkAdded += b => _ = Task.Run(() => ContentService.AddBookmarks(contentId, InReplay([b])));
+                await ContentService.AddBookmarks(contentId, InReplay(recording.GetBookmarks()));
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to copy bookmarks into the saved replay");
             }
         }
 
@@ -384,9 +518,9 @@ namespace Segra.Backend.Recorder
         /// </summary>
         private static async Task ResetReplayBuffer()
         {
-            // Take the stop semaphore so StopRecording cannot dispose the output between our
+            // Take the recorder lock so StopRecording cannot dispose the output between our
             // checks and Stop/Start. If a stop already holds it, skip the reset entirely.
-            if (!await _stopRecordingSemaphore.WaitAsync(0))
+            if (!await _recorderLock.WaitAsync(0))
             {
                 Log.Information("Skipping replay buffer reset: a recording stop is in progress.");
                 return;
@@ -401,11 +535,14 @@ namespace Segra.Backend.Recorder
                 Log.Information("Resetting replay buffer...");
 
                 bool started = await buffer.ResetAsync(TimeSpan.FromSeconds(30));
+                await ResetWebcamReplayBuffer();
 
                 if (!started)
                 {
                     string error = buffer.LastError ?? "Unknown error";
                     Log.Error($"Failed to restart replay buffer after reset: {error}");
+                    if (_alwaysOnBuffer != null)
+                        StopAlwaysOnBufferCore(failed: true);
                 }
                 else
                 {
@@ -414,7 +551,7 @@ namespace Segra.Backend.Recorder
             }
             finally
             {
-                _stopRecordingSemaphore.Release();
+                _recorderLock.Release();
             }
         }
 
@@ -424,13 +561,30 @@ namespace Segra.Backend.Recorder
         /// </summary>
         private static async Task ProcessLogQueueAsync()
         {
-            await foreach (var (level, formattedMessage) in _logChannel.Reader.ReadAllAsync())
+            await foreach (var (level, message) in _logChannel.Reader.ReadAllAsync())
             {
                 try
                 {
-                    Log.Information($"{(ObsLogLevel)level}: {formattedMessage}");
+                    if (message.Contains("there's no UI task handler") || message.Contains("segra_track_probe") || message.Contains("CoInitializeEx failed") || message.Contains("NVAudioEffects") || message.Contains("NVVideoEffects") || message.Contains("update_hook_file") || message.StartsWith("send_off_encoder_packet: Encoder packet timing for PTS") || (message.StartsWith("send_interleaved: Track") && message.Contains("encoder packet timing")))
+                        continue;
 
-                    if (formattedMessage.Contains("capture window no longer exists, terminating capture"))
+                    switch ((ObsLogLevel)level)
+                    {
+                        case ObsLogLevel.Error:
+                            Log.Error("{ObsMessage}", message);
+                            break;
+                        case ObsLogLevel.Warning:
+                            Log.Warning("{ObsMessage}", message);
+                            break;
+                        case ObsLogLevel.Debug:
+                            Log.Debug("{ObsMessage}", message);
+                            break;
+                        default:
+                            Log.Information("{ObsMessage}", message);
+                            break;
+                    }
+
+                    if (message.Contains("capture window no longer exists, terminating capture"))
                     {
                         // Some games will show the "capture window no longer exists" message when they are still running, so we wait a second to make sure it's not a false positive
                         Log.Information("Capture window no longer exists, waiting a second to make sure it's not a false positive.");
@@ -441,15 +595,42 @@ namespace Segra.Backend.Recorder
                         if ((_output != null || _bufferOutput != null) && !_isStillHookedAfterUnhook)
                         {
                             Log.Information("Capture stopped. Stopping recording.");
-                            _ = Task.Run(StopRecording);
+                            _ = Task.Run(() => StopRecording());
                         }
                         _isStillHookedAfterUnhook = false;
                     }
 
                     // This means the game is still running after unhooking. We need this to prevent the method above to accidentally stop the recording.
-                    if (formattedMessage.Contains("existing hook found"))
+                    if (message.Contains("existing hook found"))
                     {
                         _isStillHookedAfterUnhook = true;
+                    }
+
+#if !WINDOWS
+                    // The screen-share dialog was cancelled or the portal failed (screencast-portal.c)
+                    if (message.Contains("[pipewire] Failed to") || message.Contains("[pipewire] Error") || message.Contains("[portals] Error"))
+                        _portalFailed = true;
+#endif
+
+                    // libobs rebuilds a lost D3D11 device when the probe display presents (d3d11-rebuild.cpp).
+                    if (message.Contains("Rebuilding all assets"))
+                    {
+                        _lastDeviceRebuildUtc = DateTime.UtcNow;
+                        Log.Warning("Graphics device was reset; libobs rebuilt it in place");
+                    }
+
+                    // A removed device is normally rebuilt within the same frame, so only restart when no rebuild follows.
+                    if (message.Contains("Device Removed Reason") && Interlocked.Exchange(ref _deviceRemovedCheckPending, 1) == 0)
+                    {
+                        DateTime removedAtUtc = DateTime.UtcNow;
+                        string removedLine = message.Trim();
+                        _ = Task.Run(async () =>
+                        {
+                            await Task.Delay(3000);
+                            Interlocked.Exchange(ref _deviceRemovedCheckPending, 0);
+                            if (_lastDeviceRebuildUtc < removedAtUtc)
+                                RecorderHealthService.MarkRecorderLost(removedLine);
+                        });
                     }
 
                     // The replay mux thread has no failure signal; these warn lines from
@@ -458,20 +639,20 @@ namespace Segra.Backend.Recorder
                     // the replay output's log prefix ("[ffmpeg muxer: 'replay_buffer_output']")
                     // so a session/HLS muxer failure can't kill a healthy replay save.
                     if ((_activeReplaySave != null || _previousSaveIndeterminate) &&
-                        formattedMessage.Contains("'replay_buffer_output'") &&
-                        (formattedMessage.Contains("Failed to create process pipe") ||
-                         formattedMessage.Contains("Could not write headers for file") ||
-                         formattedMessage.Contains("Could not write packet for file") ||
-                         formattedMessage.Contains("Failed to create muxer thread") ||
-                         formattedMessage.Contains("Could not save buffer because encoders paused")))
+                        message.Contains("'replay_buffer_output'") &&
+                        (message.Contains("Failed to create process pipe") ||
+                         message.Contains("Could not write headers for file") ||
+                         message.Contains("Could not write packet for file") ||
+                         message.Contains("Failed to create muxer thread") ||
+                         message.Contains("Could not save buffer because")))
                     {
-                        OnReplayMuxFailureLine(formattedMessage.Trim());
+                        OnReplayMuxFailureLine(message.Trim());
                     }
 
                     // Parse window dimensions from OBS game capture logs
-                    if (formattedMessage.Contains("BufferDesc.Width:"))
+                    if (message.Contains("BufferDesc.Width:"))
                     {
-                        var match = BufferDescWidthRegex().Match(formattedMessage);
+                        var match = BufferDescWidthRegex().Match(message);
                         if (match.Success && uint.TryParse(match.Groups[1].Value, out uint width))
                         {
                             CapturedWindowWidth = width;
@@ -479,9 +660,9 @@ namespace Segra.Backend.Recorder
                         }
                     }
 
-                    if (formattedMessage.Contains("BufferDesc.Height:"))
+                    if (message.Contains("BufferDesc.Height:"))
                     {
-                        var match = BufferDescHeightRegex().Match(formattedMessage);
+                        var match = BufferDescHeightRegex().Match(message);
                         if (match.Success && uint.TryParse(match.Groups[1].Value, out uint height))
                         {
                             CapturedWindowHeight = height;
@@ -509,6 +690,14 @@ namespace Segra.Backend.Recorder
             if (IsInitialized)
                 return;
 
+            // Set by the CI UI smoke test, whose runner has no GPU
+            if (Environment.GetEnvironmentVariable("SEGRA_SKIP_OBS") == "1")
+            {
+                Log.Information("SEGRA_SKIP_OBS is set, skipping OBS");
+                AppState.Instance.HasLoadedObs = true;
+                return;
+            }
+
             try
             {
                 await CheckIfExistsOrDownloadAsync();
@@ -517,11 +706,16 @@ namespace Segra.Backend.Recorder
             {
                 Log.Error($"OBS installation failed: {ex.Message}");
 #if WINDOWS
+                // A running game keeps the previous graphics-hook loaded, so the update can't replace it
+                bool hookInUse = ex is UnauthorizedAccessException or IOException
+                    && ex.Message.Contains("graphics-hook", StringComparison.OrdinalIgnoreCase);
                 await MessageService.ShowModal(
                     "Recorder Error",
-                    "The recorder installation failed. Please check your internet connection and try again. If you have any games running, please close them and restart Segra.",
+                    hookInUse
+                        ? "The recorder could not be updated because a game is still using the old capture hook. Please close all games, then restart Segra."
+                        : "The recorder installation failed. Please check your internet connection and try again. If you have any games running, please close them and restart Segra.",
                     "error",
-                    "Could not install recorder"
+                    hookInUse ? "Close your game and restart Segra" : "Could not install recorder"
                 );
 #else
                 await MessageService.ShowModal(
@@ -536,17 +730,11 @@ namespace Segra.Backend.Recorder
             }
 
 #if WINDOWS
-            string[] missingVisualCppRuntimeDlls = NativeDependencyService.GetMissingVisualCppRuntimeDlls();
-            if (missingVisualCppRuntimeDlls.Length > 0)
+            string[] missingRuntimeDlls = NativeDependencyService.GetMissingVisualCppRuntimeDlls();
+            if (missingRuntimeDlls.Length > 0)
             {
-                string missingDlls = string.Join(", ", missingVisualCppRuntimeDlls);
-                Log.Error($"Missing Microsoft Visual C++ runtime dependency for OBS: {missingDlls}");
-                await MessageService.ShowModal(
-                    "Recorder Error",
-                    $"The recorder needs the Microsoft Visual C++ 2015-2022 x64 Redistributable. Missing: {missingDlls}. Install it from Microsoft, then restart Segra.",
-                    "error",
-                    "Missing Visual C++ runtime"
-                );
+                Log.Error("Cannot initialize OBS. Missing Visual C++ runtime DLLs: {Dlls}", string.Join(", ", missingRuntimeDlls));
+                await MessageService.ShowModal("Recorder Error", "Install the Microsoft Visual C++ x64 Redistributable and restart Segra.", "error");
                 AppState.Instance.HasLoadedObs = true;
                 return;
             }
@@ -564,26 +752,58 @@ namespace Segra.Backend.Recorder
             // Start the log queue processor before setting the log handler
             _ = Task.Run(ProcessLogQueueAsync);
 
-            Task<ObsContext> initializeTask = Task.Run(InitializeObsContext);
-            Task timeoutTask = Task.Delay(OBSInitializeTimeout);
-
             try
             {
-                Task completedTask = await Task.WhenAny(initializeTask, timeoutTask);
-                if (completedTask != initializeTask)
+                // Initialize OBS using ObsKit.NET fluent API
+#if WINDOWS
+                string baseDir = AppContext.BaseDirectory;
+                // OBS 33+ bundles keep each module in core/<module>/
+                bool coreLayout = Directory.Exists(Path.Combine(baseDir, "core"));
+                string obsModulePath = coreLayout ? Path.Combine(baseDir, "core", "%module%") : Path.Combine(baseDir, "obs-plugins", "64bit");
+                string obsModuleDataPath = coreLayout ? Path.Combine(baseDir, "core", "%module%", "data") : Path.Combine(baseDir, "data", "obs-plugins", "%module%");
+                string obsDataPath = Path.Combine(baseDir, "data", "libobs");
+                Log.Information($"OBS runtime paths: data='{obsDataPath}', modules='{obsModulePath}'");
+#else
+                // The launcher/re-exec resolves the OBS runtime and passes paths via env vars.
+                string obsModulePath = Environment.GetEnvironmentVariable("SEGRA_OBS_MODULE_PATH") ?? "./obs-plugins/";
+                string obsModuleDataPath = Environment.GetEnvironmentVariable("SEGRA_OBS_MODULE_DATA_PATH") ?? "./data/obs-plugins/%module%/";
+                string obsDataPath = Environment.GetEnvironmentVariable("SEGRA_OBS_DATA_PATH") ?? "./data/libobs/";
+                Log.Information($"Linux OBS runtime: data='{obsDataPath}', modules='{obsModulePath}'");
+#endif
+                _obsContext = Obs.Initialize(config =>
                 {
-                    Log.Error($"OBS initialization timed out after {OBSInitializeTimeout.TotalSeconds} seconds");
-                    await MessageService.ShowModal(
-                        "Recorder Error",
-                        "Starting the recorder took too long. This can happen in Windows Sandbox or on systems missing graphics/audio components. Please restart Segra and check the logs if it keeps happening.",
-                        "error",
-                        "Recorder startup timed out"
-                    );
-                    AppState.Instance.HasLoadedObs = true;
-                    return;
-                }
+                    config
+                        .WithLocale("en-US")
+                        .WithDataPath(obsDataPath)
+                        .WithModulePath(obsModulePath, obsModuleDataPath)
+#if !WINDOWS
+                        .ForHeadlessOperation()
+#endif
+                        .WithVideo(v => v
+                            .Resolution(IdleCanvasWidth, IdleCanvasHeight)
+                            .Fps(IdleFps))
+                        .WithAudio(a => a
+                            .WithSampleRate(44100)
+                            .WithSpeakers(SpeakerLayout.Stereo))
+                        .WithLogging((level, message) =>
+                        {
+                            try
+                            {
+                                // Queue the message for async processing - this is non-blocking
+                                // Some libobs messages end with '\n', which adds a blank line after the log entry
+                                _logChannel.Writer.TryWrite(((int)level, message.TrimEnd()));
+                            }
+                            catch
+                            {
+                                // Silently ignore marshaling errors to never block OBS
+                            }
+                        })
+                        .WithCrashHandler(RecorderHealthService.OnLibobsCrash);
+                });
 
-                _obsContext = await initializeTask;
+                // Disable auto-dispose for manual resource management
+                Obs.AutoDispose = false;
+
                 InstalledOBSVersion = Obs.Version;
                 Log.Information("OBS version: " + InstalledOBSVersion);
 
@@ -594,21 +814,28 @@ namespace Segra.Backend.Recorder
                 AppState.Instance.HasLoadedObs = true;
                 Log.Information("OBS initialized successfully!");
 
+                AppState.Instance.MaxAudioTracks = ObsAudioTrackLimit.Value;
+
                 // Hotkeys register through OBS's own hotkey system, so this can only run
                 // once OBS is initialized. A failure here must not be reported as an OBS
                 // initialization failure - OBS itself is already up at this point.
                 try
                 {
-                    KeybindCaptureService.Start();
+                    HotkeyCaptureService.Start();
                 }
                 catch (Exception ex)
                 {
-                    Log.Error(ex, "Failed to register keybind hotkeys");
+                    Log.Error(ex, "Failed to register hotkeys");
                 }
 
                 _ = Task.Run(RecoveryService.CheckForOrphanedFilesAsync);
+                RecorderHealthService.StartWatchdog();
+                SyncAlwaysOnBuffer();
+#if WINDOWS
+                _ = CreateDeviceLossProbeAsync();
+#endif
                 _ = GameDetectionService.StartAsync();
-                GameDetectionService.ForegroundHook.Start();
+                BackgroundWork.ScheduleMemoryRelease();
             }
             catch (Exception ex)
             {
@@ -623,61 +850,21 @@ namespace Segra.Backend.Recorder
             }
         }
 
-        private static ObsContext InitializeObsContext()
-        {
-            Log.Information("Initializing OBS context");
-
-#if WINDOWS
-            string baseDir = AppContext.BaseDirectory;
-            string obsModulePath = Path.Combine(baseDir, "obs-plugins", "64bit");
-            string obsModuleDataPath = Path.Combine(baseDir, "data", "obs-plugins", "%module%");
-            string obsDataPath = Path.Combine(baseDir, "data", "libobs");
-            Log.Information($"OBS runtime paths: data='{obsDataPath}', modules='{obsModulePath}'");
-#else
-            // The launcher/re-exec resolves the OBS runtime and passes paths via environment variables.
-            string obsModulePath = Environment.GetEnvironmentVariable("SEGRA_OBS_MODULE_PATH") ?? "./obs-plugins/";
-            string obsModuleDataPath = Environment.GetEnvironmentVariable("SEGRA_OBS_MODULE_DATA_PATH") ?? "./data/obs-plugins/%module%/";
-            string obsDataPath = Environment.GetEnvironmentVariable("SEGRA_OBS_DATA_PATH") ?? "./data/libobs/";
-            Log.Information($"Linux OBS runtime: data='{obsDataPath}', modules='{obsModulePath}'");
-#endif
-
-            ObsContext context = Obs.Initialize(config =>
-            {
-                config
-                    .WithLocale("en-US")
-                    .WithDataPath(obsDataPath)
-                    .WithModulePath(obsModulePath, obsModuleDataPath)
-#if !WINDOWS
-                    .ForHeadlessOperation()
-#endif
-                    .WithVideo(v => v
-                        .Resolution(1920, 1080)
-                        .Fps(60))
-                    .WithAudio(a => a
-                        .WithSampleRate(44100)
-                        .WithSpeakers(SpeakerLayout.Stereo))
-                    .WithLogging((level, message) =>
-                    {
-                        try
-                        {
-                            _logChannel.Writer.TryWrite(((int)level, message));
-                        }
-                        catch
-                        {
-                            // Silently ignore marshaling errors to never block OBS.
-                        }
-                    });
-            });
-
-            Obs.AutoDispose = false;
-            return context;
-        }
-
         public static void Shutdown()
         {
+            _isExiting = true;
+            CancelPendingStart();
+
             if (!IsInitialized)
             {
                 Log.Information("OBS is not initialized, skipping shutdown");
+                return;
+            }
+
+            // Let an in-flight start or stop finish before OBS is torn down
+            if (!_recorderLock.Wait(TimeSpan.FromSeconds(5)))
+            {
+                Log.Warning("Recorder is still busy; skipping OBS shutdown");
                 return;
             }
 
@@ -685,12 +872,17 @@ namespace Segra.Backend.Recorder
             {
                 Log.Information("Shutting down OBS...");
 
-                KeybindCaptureService.Stop();
+                HotkeyCaptureService.Stop();
 
                 // Manually clean up all resources since AutoDispose is false
                 DisposeOutput();
                 DisposeSources();
                 DisposeEncoders();
+
+#if WINDOWS
+                _deviceLossProbe?.Dispose();
+                _deviceLossProbe = null;
+#endif
 
                 // Dispose the OBS context last
                 _obsContext?.Dispose();
@@ -703,13 +895,158 @@ namespace Segra.Backend.Recorder
             {
                 Log.Error(ex, "Error during OBS shutdown");
             }
+            finally
+            {
+                _recorderLock.Release();
+            }
+        }
+
+        // Not for process-exit stops: launcher chains exit PIDs while the start moves on to the real game
+        private static void CancelPendingStart() =>
+            Interlocked.Exchange(ref _userStop, new CancellationTokenSource()).Cancel();
+
+#if WINDOWS
+        // libobs only detects a lost D3D11 device when presenting a swap chain, and rebuilds it right there
+        // (libobs-d3d11/d3d11-rebuild.cpp). Segra renders to no window, so this hidden display supplies the present.
+        private static PreviewDisplay? _deviceLossProbe;
+
+        private static async Task CreateDeviceLossProbeAsync()
+        {
+            try
+            {
+                nint windowHandle = await OBSWindow.HandleReady.Task;
+                _deviceLossProbe = new PreviewDisplay(windowHandle, 16, 16);
+                Log.Information("Device-loss probe display created");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Could not create the device-loss probe display: {ex.Message}");
+            }
+        }
+
+        private enum GpuSchedulingClass { Idle, BelowNormal, Normal, AboveNormal, High, Realtime }
+
+        [LibraryImport("gdi32.dll")]
+        private static partial int D3DKMTGetProcessSchedulingPriorityClass(nint process, out GpuSchedulingClass priorityClass);
+
+        [LibraryImport("gdi32.dll")]
+        private static partial int D3DKMTSetProcessSchedulingPriorityClass(nint process, GpuSchedulingClass priorityClass);
+
+        private static readonly object _gpuPriorityLock = new();
+        private static GpuSchedulingClass? _idleGpuSchedulingClass;
+
+        private static void SetGpuSchedulingClass(GpuSchedulingClass priorityClass)
+        {
+            using var process = Process.GetCurrentProcess();
+            if (D3DKMTGetProcessSchedulingPriorityClass(process.Handle, out var current) == 0 && current == priorityClass)
+                return;
+
+            int status = D3DKMTSetProcessSchedulingPriorityClass(process.Handle, priorityClass);
+            if (status == 0)
+                Log.Information($"GPU priority set to {priorityClass}");
+            else
+                Log.Warning($"Failed to set GPU priority to {priorityClass}: 0x{status:X8}");
+        }
+#endif
+
+        private static void SetRecordingGpuPriority(bool recording)
+        {
+#if WINDOWS
+            lock (_gpuPriorityLock)
+            {
+                if (recording)
+                {
+                    // libobs never changes the class on Intel adapters
+                    if (AppState.Instance.GpuVendor == GpuVendor.Intel)
+                        return;
+
+                    if (_idleGpuSchedulingClass == null)
+                    {
+                        using var process = Process.GetCurrentProcess();
+                        if (D3DKMTGetProcessSchedulingPriorityClass(process.Handle, out var current) != 0)
+                            return;
+                        _idleGpuSchedulingClass = current;
+                    }
+                    SetGpuSchedulingClass(Settings.Instance.GpuPriority == GpuPriority.Realtime ? GpuSchedulingClass.Realtime : GpuSchedulingClass.High);
+                }
+                else if (_idleGpuSchedulingClass is { } idle)
+                {
+                    _idleGpuSchedulingClass = null;
+                    SetGpuSchedulingClass(idle);
+                }
+            }
+#endif
+        }
+
+        public static void ApplyGpuPrioritySetting()
+        {
+#if WINDOWS
+            lock (_gpuPriorityLock)
+            {
+                if (_idleGpuSchedulingClass != null)
+                    SetRecordingGpuPriority(true);
+            }
+#endif
+        }
+
+        // Bounded variants for exit paths: a wedged libobs must never keep Segra from exiting.
+        public static bool TryStopRecording(TimeSpan timeout)
+        {
+            _isExiting = true;
+            try
+            {
+                Task stop = Task.Run(async () =>
+                {
+                    await StopRecording(userRequested: true);
+                    while (AppState.Instance.IsFinishingRecording)
+                        await Task.Delay(100);
+                });
+                if (stop.Wait(timeout))
+                    return true;
+
+                Log.Warning($"StopRecording did not finish within {timeout.TotalSeconds:F0}s; continuing");
+                return false;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Error stopping recording");
+                return false;
+            }
+        }
+
+        public static void TryShutdown(TimeSpan timeout)
+        {
+            try
+            {
+                if (!Task.Run(Shutdown).Wait(timeout))
+                    Log.Warning($"OBS shutdown did not finish within {timeout.TotalSeconds:F0}s; continuing");
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Error during OBS shutdown");
+            }
+        }
+
+        private static string? GetActiveEncoderId(EffectiveRecordingSettings eff) =>
+            _hdrEncoderId ?? eff.Codec?.InternalEncoderId;
+
+        private static void CapHardwareH264Width(ref uint outputWidth, ref uint outputHeight, string? encoderId)
+        {
+            if (outputWidth <= MaxHardwareH264Width || encoderId == null
+                || EncoderInfo.Get(encoderId) is not { IsHardware: true, Codec: "h264" })
+                return;
+
+            outputHeight = (uint)(Math.Round(outputHeight * ((double)MaxHardwareH264Width / outputWidth) / 4.0) * 4);
+            outputWidth = MaxHardwareH264Width;
+
+            Log.Information($"Downscaling to {outputWidth}x{outputHeight}, the widest {encoderId} can encode");
         }
 
         /// <summary>
         /// Configures OBS video settings based on the provided dimensions.
         /// </summary>
         /// <param name="is4by3">True if the content was detected as 4:3 and stretched to 16:9.</param>
-        private static void ResetVideoSettings(out bool is4by3, uint? customFps = null, uint? customOutputWidth = null, uint? customOutputHeight = null, string? customResolution = null)
+        private static void ResetVideoSettings(out bool is4by3, uint? customFps = null, uint? customOutputWidth = null, uint? customOutputHeight = null, string? customResolution = null, string? encoderId = null)
         {
             SettingsService.GetPrimaryMonitorResolution(out uint baseWidth, out uint baseHeight);
 
@@ -752,10 +1089,17 @@ namespace Segra.Backend.Recorder
                 Log.Information($"Downscaling from {baseWidth}x{baseHeight} to {outputWidth}x{outputHeight} (max height: {maxHeight})");
             }
 
+            CapHardwareH264Width(ref outputWidth, ref outputHeight, encoderId);
+
             _currentBaseWidth = baseWidth;
             _currentBaseHeight = baseHeight;
             _currentOutputWidth = outputWidth;
             _currentOutputHeight = outputHeight;
+
+            // Coming from a clean idle canvas there is nothing to flush, and the flush would wait out an idle frame
+            if (!_videoIdle)
+                FlushGraphicsTasks();
+            _videoIdle = false;
 
             // Must be set on every reset: OBSKit reuses its settings object, so a prior HDR
             // recording would otherwise leave the next SDR one in P010/PQ.
@@ -772,37 +1116,116 @@ namespace Segra.Backend.Recorder
             });
         }
 
+        private static void ResetVideoToIdle()
+        {
+            // A reset on broken graphics can hang (issue 231)
+            if (!IsInitialized || _isExiting || RecorderHealthService.IsRecorderLost)
+                return;
+
+            try
+            {
+                FlushGraphicsTasks();
+                Obs.SetVideo(v => v
+                    .BaseResolution(IdleCanvasWidth, IdleCanvasHeight)
+                    .OutputResolution(IdleCanvasWidth, IdleCanvasHeight)
+                    .Fps(IdleFps)
+                    .Sdr());
+                _videoIdle = true;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to reset video to idle: {ex.Message}");
+            }
+        }
+
+        // obs_reset_video drops queued graphics tasks, which is where destroyed display captures release their DXGI duplicator
+        // (https://github.com/obsproject/obs-studio/pull/14004)
+        private static void FlushGraphicsTasks()
+        {
+            if (Obs.WaitForDestroyQueue())
+                Obs.QueueTask(ObsTaskType.Graphics, () => { }, wait: true);
+        }
+
         // Effective recording settings (global overlaid with per-game overrides) resolved at the start of
-        // the active recording. Consumed by StartRecording, OnRecordingStopped and the keybind handler so
+        // the active recording. Consumed by StartRecording, OnRecordingStopped and the hotkey handler so
         // they all agree on the same values for the duration of the recording.
         private static EffectiveRecordingSettings? _activeEffectiveSettings;
         public static EffectiveRecordingSettings? ActiveEffectiveSettings => _activeEffectiveSettings;
 
         public static bool StartRecording(string name = "Manual Recording", string exePath = "Unknown", bool startManually = false, int? pid = null)
         {
+            // Read before waiting for the lock, so a user stop while this start is queued cancels it too
+            CancellationToken cancel = Volatile.Read(ref _userStop).Token;
+            bool started = false;
             // Held for the whole call (not just a wait-then-release at entry) so Start and Stop can never interleave.
-            _stopRecordingSemaphore.Wait();
+            _recorderLock.Wait();
             try
             {
-                return StartRecordingCore(name, exePath, startManually, pid);
+                StopAlwaysOnBufferCore();
+                started = StartRecordingCore(name, exePath, startManually, pid, cancel);
+                return started;
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to start recording");
+                AppState.Instance.PreRecording = null;
+                GameDetectionService.PreventRetryRecording = true;
+
+                // A failed video reset means libobs's graphics are gone for this process; every later start would fail the same way.
+                // Marked before the cleanup so its idle video reset is skipped.
+                bool videoLost = ex is ObsKit.NET.Exceptions.ObsVideoResetException;
+                if (videoLost)
+                    RecorderHealthService.MarkRecorderLost(ex.Message);
+
+                try
+                {
+                    DisposeRecording();
+                }
+                catch (Exception cleanupEx)
+                {
+                    Log.Error(cleanupEx, "Cleanup after the failed start also failed");
+                }
+
+                if (!videoLost)
+                {
+                    Task.Run(() => ShowModal("Recording failed", "Failed to start recording. Check the log for more details.", "error"));
+                    Task.Run(() => PlaySound("error"));
+                }
+
+                return false;
             }
             finally
             {
-                _stopRecordingSemaphore.Release();
+                _recorderLock.Release();
+
+                if (!started)
+                    SyncAlwaysOnBuffer();
             }
         }
 
-        private static bool StartRecordingCore(string name, string exePath, bool startManually, int? pid)
+        private static bool StartRecordingCore(string name, string exePath, bool startManually, int? pid, CancellationToken cancel, bool alwaysOn = false)
         {
+#if !WINDOWS
+            _portalFailed = false;
+#endif
             if (!IsOBSInstalled())
             {
                 Log.Information("OBS is not installed. Skipping recording.");
+                AppState.Instance.PreRecording = null;
                 return false;
             }
 
             if (!IsInitialized)
             {
                 Log.Information("OBS is not initialized. Skipping recording.");
+                AppState.Instance.PreRecording = null;
+                return false;
+            }
+
+            if (IsHeldForSleep)
+            {
+                Log.Information("The system is going to sleep or just woke up. Skipping recording.");
+                AppState.Instance.PreRecording = null;
                 return false;
             }
 
@@ -810,6 +1233,10 @@ namespace Segra.Backend.Recorder
             // Note: the static _activeEffectiveSettings is only published once the early-return guards
             // below have passed, so a blocked start attempt can never clobber an active recording's settings.
             EffectiveRecordingSettings eff = GameSettingsService.Resolve(exePath);
+            var startSettings = alwaysOn ? null : MessageService.GetRecordingStartSettings();
+            bool splitIntoMatches = Settings.Instance.SplitSessionsIntoMatches;
+            if (alwaysOn)
+                eff.RecordingMode = RecordingMode.Buffer;
 
             bool isReplayBufferMode = eff.RecordingMode == RecordingMode.Buffer;
             bool isSessionMode = eff.RecordingMode == RecordingMode.Session;
@@ -830,12 +1257,13 @@ namespace Segra.Backend.Recorder
             // checks below intentionally run after this so they estimate using the per-game bitrate.
             _activeEffectiveSettings = eff;
 
-            // Prevent starting if any of the system, recording or temp drives are almost full
+            // Prevent starting if any of the system, recording or temp drives are almost full.
+            // The always-on buffer lives in memory until a save, so it skips these checks.
             List<StorageService.FullDrive> fullDrives = StorageService.GetFullDrives();
-            if (fullDrives.Count > 0)
+            if (!alwaysOn && fullDrives.Count > 0)
             {
-                string drivesText = string.Join(", ", fullDrives.Select(d => $"{d.Label} ({d.Root.TrimEnd('\\')}) is {d.UsedPercent:F1}% full"));
-                Log.Error($"Cannot start recording, drive(s) over {StorageService.DriveFullThresholdPercent:F0}% full: {drivesText}");
+                string drivesText = string.Join(", ", fullDrives.Select(d => $"{d.Label} ({d.Root.TrimEnd('\\')}) only has {d.FreeGb:F1} GB free"));
+                Log.Error($"Cannot start recording, drive(s) below {StorageService.MinimumSystemFreeSpaceBytes / StorageService.BYTES_PER_GB} GB free: {drivesText}");
                 // Stop the game detection polling loop from retrying until the user switches foreground window
                 GameDetectionService.PreventRetryRecording = true;
                 Task.Run(() => ShowModal("Not enough disk space", $"Recording cannot start because {drivesText}. Free up some space and try again.", "error"));
@@ -848,7 +1276,7 @@ namespace Segra.Backend.Recorder
             // configured bitrate (same threshold the in-recording monitor would immediately stop at).
             long? freeBytes = StorageService.GetContentDriveFreeBytes();
             long freeSpaceThreshold = GetRecordingFreeSpaceThresholdBytes();
-            if (freeBytes != null && freeBytes.Value < freeSpaceThreshold)
+            if (!alwaysOn && freeBytes != null && freeBytes.Value < freeSpaceThreshold)
             {
                 double freeMb = freeBytes.Value / (1024.0 * 1024.0);
                 long thresholdMb = freeSpaceThreshold / (1024 * 1024);
@@ -870,26 +1298,32 @@ namespace Segra.Backend.Recorder
             _isHdrRecording = false;
             _hdrEncoderId = null;
 #if WINDOWS
+            _isHdrDisplay = false;
             try
             {
-                if (!eff.EnableHdr)
-                {
-                    Log.Information("HDR recording is disabled in settings; recording in SDR.");
-                }
-                else
-                {
-                    // Base HDR on the monitor whose content we actually capture: for a game, the monitor
-                    // the game window is on (so a game on an SDR monitor is never forced to PQ); for a
-                    // manual recording, the selected display.
-                    string? hdrTargetDeviceId = startManually
-                        ? GetCaptureTargetDeviceId()
-                        : ResolveGameHdrTargetDeviceId();
+                // Base HDR on the monitor whose content we actually capture: for a game, the monitor
+                // the game window is on (so a game on an SDR monitor is never forced to PQ); for a
+                // manual recording, the selected display.
+                string? hdrTargetDeviceId = startManually
+                    ? GetCaptureTargetDeviceId()
+                    : ResolveGameHdrTargetDeviceId(cancel);
+                _isHdrDisplay = DisplayConfigService.IsDisplayHdrActive(hdrTargetDeviceId);
 
-                    if (HdrDetectionService.IsDisplayHdrActive(hdrTargetDeviceId))
+                if (_isHdrDisplay)
+                {
+                    if (!eff.EnableHdr)
+                    {
+                        Log.Information("HDR recording is disabled in settings; tone-mapping HDR to SDR.");
+                    }
+                    else
                     {
                         string userEncoderId = eff.Codec?.InternalEncoderId ?? string.Empty;
                         string? hdrEncoderId = EncoderInfo.FindHdrCapable(userEncoderId)?.Id;
-                        if (hdrEncoderId != null)
+                        if (hdrEncoderId != null && _hdrStartFailedEncoders.Contains(hdrEncoderId))
+                        {
+                            Log.Warning($"HDR encoder '{hdrEncoderId}' failed to start earlier; tone-mapping HDR to SDR.");
+                        }
+                        else if (hdrEncoderId != null)
                         {
                             _isHdrRecording = true;
                             _hdrEncoderId = hdrEncoderId;
@@ -899,7 +1333,7 @@ namespace Segra.Backend.Recorder
                         }
                         else
                         {
-                            Log.Warning("HDR display detected but no HDR-capable (HEVC/AV1) encoder is available; recording in SDR.");
+                            Log.Warning("HDR display detected but no HDR-capable (HEVC/AV1) encoder is available; tone-mapping HDR to SDR.");
                         }
                     }
                 }
@@ -909,6 +1343,7 @@ namespace Segra.Backend.Recorder
                 Log.Warning($"HDR detection failed, recording in SDR: {ex.Message}");
                 _isHdrRecording = false;
                 _hdrEncoderId = null;
+                _isHdrDisplay = false;
             }
 #endif
 
@@ -919,7 +1354,9 @@ namespace Segra.Backend.Recorder
             DisposeEncoders();
 
             // Configure video settings specifically for this recording/buffer
-            ResetVideoSettings(out _, customFps: (uint)eff.FrameRate, customResolution: eff.Resolution);
+            var displaySize = startManually ? GetSelectedDisplaySize() : null;
+            ResetVideoSettings(out _, customFps: (uint)eff.FrameRate, customOutputWidth: displaySize?.Width, customOutputHeight: displaySize?.Height,
+                customResolution: eff.Resolution, encoderId: GetActiveEncoderId(eff));
 
             _mainScene = new Scene("Recording Scene");
             Log.Information("Created recording scene");
@@ -928,77 +1365,58 @@ namespace Segra.Backend.Recorder
             if (startManually)
             {
                 Log.Information("Manual recording started - using display capture");
-                AddMonitorCapture();
+                // The always-on buffer restarts often; a missing display shouldn't raise a modal each time
+                AddMonitorCapture(warnIfNotFound: !alwaysOn);
                 // Use base dimensions for bounds - scene canvas is at base resolution
                 _displayItem?.SetBounds(ObsBoundsType.ScaleInner, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
             }
 #if WINDOWS
             else
             {
-                // Add display capture first (bottom layer - fallback)
+                // Layers, bottom to top: display capture, window capture, game capture
                 AddMonitorCapture();
+                // A launcher's game exe can start before the sources exist, so take the latest one
+                string? preRecordingExe = AppState.Instance.PreRecording?.Exe;
+                string captureFileName = string.IsNullOrEmpty(preRecordingExe) ? fileName : Path.GetFileName(preRecordingExe);
+                _captureWindowSpec = $"*:*:{captureFileName}";
+                AddWindowCapture(_captureWindowSpec);
 
-                // Create game capture source for automatic game detection
-                try
-                {
-                    GameCaptureSource = new GameCapture("gameplay", GameCapture.CaptureMode.SpecificWindow);
-                    GameCaptureSource.SetWindow($"*:*:{fileName}");
-                    GameCaptureSource.Volume = eff.VolumeMultiplier;
-
-                    // OBS can't auto-detect HDR game capture and defaults a 10-bit (R10G10B10A2)
-                    // swapchain to sRGB, so an HDR game would be captured as SDR. Force Rec.2100 PQ.
-                    if (_isHdrRecording)
-                    {
-                        GameCaptureSource.SetRgb10A2ColorSpace(GameCapture.Rgb10A2ColorSpace.Pq2100);
-                        Log.Information("Game capture color space set to Rec.2100 PQ (HDR)");
-                    }
-
-                    // Enable capture_audio on game capture when using GameOnly or GameAndDiscord mode
-                    if (Settings.Instance.AudioOutputMode != AudioOutputMode.All)
-                    {
-                        GameCaptureSource.SetCaptureAudio();
-                        Log.Information($"Game capture audio enabled (mode: {Settings.Instance.AudioOutputMode})");
-                    }
-
-                    Log.Information($"Game capture configured for: {fileName}");
-
-                    // Add game capture to scene (top layer - visible when hooked)
-                    _gameCaptureItem = _mainScene.AddSource(GameCaptureSource);
-
-                    // Start a timer to check if game capture hooks within 90 seconds
-                    StartGameCaptureHookTimeoutTimer();
-
-                    // Subscribe to GameCapture's hooked/unhooked events (IsHooked is tracked automatically)
-                    GameCaptureSource!.Hooked += OnGameCaptureHookedEvent;
-                    GameCaptureSource.Unhooked += OnGameCaptureUnhookedEvent;
-                }
-                catch (Exception ex)
-                {
-                    Log.Warning($"Game Capture source not available: {ex.Message}. Using Display Capture only.");
-                    GameCaptureSource = null;
-                }
+                // The game hook serves one app per game, so leave it to OBS Studio while it streams or records
+                if (ObsStudioOutput.IsStreamingOrRecording())
+                    Log.Information("OBS Studio is streaming or recording, skipping game capture");
+                else if (IsGameHookTaken(captureFileName))
+                    Log.Information("Another app has the game hook, skipping game capture");
+                else
+                    AddGameCapture(_captureWindowSpec, withHookTimeout: true);
 
                 // Try to get the window dimensions for the game
-                if (WindowUtils.GetWindowDimensionsByPreRecordingExeOrPid(out uint windowWidth, out uint windowHeight))
+                if (WindowUtils.GetWindowDimensionsByPreRecordingExeOrPid(out uint windowWidth, out uint windowHeight, cancel))
                 {
                     ResetVideoSettings(
                         out bool is4by3,
                         customFps: (uint)eff.FrameRate,
                         customOutputWidth: windowWidth,
                         customOutputHeight: windowHeight,
-                        customResolution: eff.Resolution
+                        customResolution: eff.Resolution,
+                        encoderId: GetActiveEncoderId(eff)
                     );
 
                     // Scene item bounds must use BASE dimensions (not output) because the scene canvas is at base resolution.
                     // For 4:3 content: base is 4:3, output is 16:9 - OBS handles the stretch at the output level.
                     // For non-4:3: base == output, ScaleInner ensures content scales with black bars if window shrinks.
-                    var boundsType = is4by3 ? ObsBoundsType.Stretch : ObsBoundsType.ScaleInner;
-                    _gameCaptureItem?.SetBounds(boundsType, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
-                    _displayItem?.SetBounds(boundsType, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
+                    _captureBoundsType = is4by3 ? ObsBoundsType.Stretch : ObsBoundsType.ScaleInner;
+                    ApplyCaptureBounds(_gameCaptureItem);
+                    ApplyCaptureBounds(_windowCaptureItem);
+                    ApplyCaptureBounds(_displayItem);
+
+                    FollowGameMonitor(WindowUtils.TryGetPreRecordingWindowHandle());
                 }
                 else
                 {
-                    _ = Task.Run(StopRecording);
+                    if (cancel.IsCancellationRequested)
+                        Log.Information("Recording start cancelled");
+                    AppState.Instance.PreRecording = null;
+                    DisposeRecording();
                     return false;
                 }
             }
@@ -1010,15 +1428,24 @@ namespace Segra.Backend.Recorder
                 AddMonitorCapture();
                 _displayItem?.SetBounds(ObsBoundsType.ScaleInner, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
             }
+
+            if (!FitCanvasToPortalScreen(eff, cancel))
+            {
+                AppState.Instance.PreRecording = null;
+                DisposeRecording();
+                return false;
+            }
 #endif
 
             // Fastest retries the hook every 0.2s instead of 2s. If it hasn't hooked by then it
             // isn't going to, so back off instead of retrying that fast for the whole session.
-            GameCaptureSource?.SetHookRate(GameCapture.HookRate.Fastest);
+            // Bound to this start's source so a quick handoff can't cut the next recording's window short.
+            var gameCapture = GameCaptureSource;
+            gameCapture?.SetHookRate(GameCapture.HookRate.Fastest);
             _ = Task.Run(async () =>
             {
                 await Task.Delay(FastHookWindowMs);
-                try { GameCaptureSource?.SetHookRate(GameCapture.HookRate.Normal); }
+                try { if (gameCapture != null && gameCapture == GameCaptureSource) gameCapture.SetHookRate(GameCapture.HookRate.Normal); }
                 catch (Exception ex) { Log.Warning($"Failed to reset game capture hook rate: {ex.Message}"); }
             });
 
@@ -1027,12 +1454,41 @@ namespace Segra.Backend.Recorder
 
             // OBS doesn't try to hook until the scene is live, so give it a moment here rather
             // than opening the recording on display capture for a hook that was about to land.
-            for (int i = 0; i < HookWaitMs / 50 && GameCaptureSource?.IsHooked == false; i++)
-                Thread.Sleep(50);
+            for (int i = 0; i < HookWaitMs / 50 && GameCaptureSource?.IsHooked == false && !cancel.IsCancellationRequested; i++)
+                cancel.WaitHandle.WaitOne(50);
+#if WINDOWS
+            if (GameCaptureSource?.IsHooked == true)
+                WaitHandle.WaitAny([_colorSpaceChecked.WaitHandle, cancel.WaitHandle], ColorSpaceCheckWaitMs);
+#endif
 
-            string encoderId = eff.Codec!.InternalEncoderId;
-            if (_isHdrRecording && _hdrEncoderId != null)
-                encoderId = _hdrEncoderId;
+            if (cancel.IsCancellationRequested)
+            {
+                Log.Information("Recording start cancelled");
+                AppState.Instance.PreRecording = null;
+                DisposeRecording();
+                return false;
+            }
+
+#if WINDOWS
+            // The hook can report its real size after the window size was used, so redo the 4:3 check
+            if (Settings.Instance.Stretch4By3 && _captureBoundsType != ObsBoundsType.Stretch && GameCaptureSource?.IsHooked == true
+                && CapturedWindowWidth is uint hookedWidth && CapturedWindowHeight is uint hookedHeight && hookedHeight > 0
+                && Math.Abs((double)hookedWidth / hookedHeight - 4.0 / 3.0) < 0.1)
+            {
+                ResetVideoSettings(
+                    out bool hookedIs4by3,
+                    customFps: (uint)eff.FrameRate,
+                    customOutputWidth: hookedWidth,
+                    customOutputHeight: hookedHeight,
+                    customResolution: eff.Resolution,
+                    encoderId: GetActiveEncoderId(eff)
+                );
+                _captureBoundsType = hookedIs4by3 ? ObsBoundsType.Stretch : ObsBoundsType.ScaleInner;
+                ApplyCaptureBounds(_gameCaptureItem);
+            }
+#endif
+
+            string encoderId = GetActiveEncoderId(eff)!;
             Log.Information($"Using encoder: {encoderId}{(_isHdrRecording ? " (HDR)" : "")}");
 
             using var videoEncoderSettings = new ObsKit.NET.Core.Settings();
@@ -1047,7 +1503,9 @@ namespace Segra.Backend.Recorder
             }
             else
             {
-                videoEncoderSettings.Set("preset", "Quality");
+                // Only AMF has a preset by this name, the other encoders keep their default preset
+                if (encoderId.Contains("amf", StringComparison.OrdinalIgnoreCase))
+                    videoEncoderSettings.Set("preset", "Quality");
                 // HEVC needs the Main 10 profile for 10-bit HDR; AV1 derives bit depth from the P010 input.
                 videoEncoderSettings.Set("profile", _isHdrRecording && EncoderInfo.Get(encoderId)?.Codec == "hevc" ? "main10" : "high");
                 videoEncoderSettings.Set("use_bufsize", true);
@@ -1087,6 +1545,19 @@ namespace Segra.Backend.Recorder
                 }
 
                 ApplyNvencBFrameLimit(videoEncoderSettings, encoderId);
+
+                if (encoderId.Contains("nvenc", StringComparison.OrdinalIgnoreCase))
+                {
+                    // Two-pass, adaptive quantization and look-ahead add GPU work that a GPU-bound game starves until the encoder falls behind
+                    videoEncoderSettings.Set("multipass", "disabled");
+                    videoEncoderSettings.Set("adaptive_quantization", false);
+                    videoEncoderSettings.Set("lookahead", false);
+                }
+                else if (encoderId.Contains("qsv", StringComparison.OrdinalIgnoreCase) && (eff.RateControl is "CBR" or "VBR"))
+                {
+                    // Look-ahead adds GPU work and has failed to start on some Intel GPUs; "ultra-low" is the only QSV latency that turns it off
+                    videoEncoderSettings.Set("latency", "ultra-low");
+                }
             }
 
             try
@@ -1100,6 +1571,7 @@ namespace Segra.Backend.Recorder
                 _isHdrRecording = false;
                 _hdrEncoderId = null;
 
+                CapHardwareH264Width(ref _currentOutputWidth, ref _currentOutputHeight, GetActiveEncoderId(eff));
                 Obs.SetVideo(v => v
                     .BaseResolution(_currentBaseWidth, _currentBaseHeight)
                     .OutputResolution(_currentOutputWidth, _currentOutputHeight)
@@ -1112,6 +1584,17 @@ namespace Segra.Backend.Recorder
                 _videoEncoder = new VideoEncoder(encoderId, "Segra Recorder", videoEncoderSettings);
             }
 
+            AddWebcam(encoderId, eff);
+
+            // Without a microphone, Linux's default input is a speaker monitor, which would record the desktop audio twice
+            bool skipDefaultInput = false;
+#if !WINDOWS
+            skipDefaultInput = Settings.Instance.InputDevices?.Any(d => d.Id == "default") == true
+                && Platform.Linux.LinuxAudioDeviceService.DefaultSourceIsMonitor();
+            if (skipDefaultInput)
+                Log.Information("No microphone found; skipping the default input device");
+#endif
+
             // Create audio sources and add to scene
             if (Settings.Instance.InputDevices != null && Settings.Instance.InputDevices.Count > 0)
             {
@@ -1119,20 +1602,22 @@ namespace Segra.Backend.Recorder
                 {
                     if (!string.IsNullOrEmpty(deviceSetting.Id))
                     {
+                        if (skipDefaultInput && deviceSetting.Id == "default")
+                            continue;
+
                         string sourceName = $"Microphone_{_micSources.Count + 1}";
                         var micSource = deviceSetting.Id == "default"
                             ? AudioInputCapture.FromDefault(sourceName)
                             : AudioInputCapture.FromDevice(deviceSetting.Id, sourceName);
 
-                        // Apply Force Mono if enabled
-                        SetForceMono(micSource, Settings.Instance.ForceMonoInputSources);
+                        SetForceMono(micSource, deviceSetting.ForceMono);
 
                         micSource.Volume = deviceSetting.Volume;
 
                         _mainScene!.AddSource(micSource);
                         _micSources.Add(micSource);
 
-                        if (Settings.Instance.InputNoiseSuppression)
+                        if (deviceSetting.NoiseSuppression)
                         {
                             try
                             {
@@ -1157,9 +1642,15 @@ namespace Segra.Backend.Recorder
             }
 
             var audioOutputMode = Settings.Instance.AudioOutputMode;
+            _recordingAudioOutputMode = audioOutputMode;
 
-            // Always add desktop audio sources - they serve as fallback until game hooks in GameOnly/GameAndDiscord modes
-            if (Settings.Instance.OutputDevices != null && Settings.Instance.OutputDevices.Count > 0)
+            // Game audio is captured from the game process; output devices are only used in Everything
+            // mode, for manual recordings, or when process capture is unavailable
+            if (audioOutputMode != AudioOutputMode.All && !startManually && _captureWindowSpec != null)
+                TryAddGameAudioSource(_captureWindowSpec, eff.VolumeMultiplier);
+            bool useGameAudio = _gameAudioSource != null;
+
+            if (!useGameAudio && Settings.Instance.OutputDevices != null && Settings.Instance.OutputDevices.Count > 0)
             {
                 foreach (var deviceSetting in Settings.Instance.OutputDevices)
                 {
@@ -1180,22 +1671,9 @@ namespace Segra.Backend.Recorder
                 }
             }
 
-            if (Settings.Instance.ProcessAudioSources != null && Settings.Instance.ProcessAudioSources.Count > 0)
-            {
-                foreach (var processSetting in Settings.Instance.ProcessAudioSources)
-                {
-                    var processSource = TryAddProcessAudioSource(processSetting, muted: false);
-                    if (processSource != null)
-                    {
-                        processSource.Volume = processSetting.Volume;
-                    }
-                }
-            }
-
-            // In GameAndDiscord mode, capture audio from running voice chat apps. Sources start muted
-            // (desktop audio covers voice chat until the game hooks); apps launched mid-recording are
-            // added via OnVoiceChatAppStarted.
-            if (audioOutputMode == AudioOutputMode.GameAndDiscord && GameCaptureSource != null)
+            // In GameAndDiscord mode, capture audio from running voice chat apps; apps launched
+            // mid-recording are added via OnVoiceChatAppStarted.
+            if (useGameAudio && audioOutputMode == AudioOutputMode.GameAndDiscord)
             {
                 foreach (var app in VoiceChatApps)
                 {
@@ -1205,11 +1683,30 @@ namespace Segra.Backend.Recorder
                 }
             }
 
+#if WINDOWS
+            // With desktop capture, application sources are isolated tracks only.
+            if (useGameAudio || Settings.Instance.EnableSeparateAudioTracks)
+            {
+                // Skip apps already captured by the game audio or voice chat sources
+                var capturedExes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                if (useGameAudio)
+                    capturedExes.Add(_captureWindowSpec!.Split(':')[^1]);
+                if (useGameAudio && audioOutputMode == AudioOutputMode.GameAndDiscord)
+                    capturedExes.UnionWith(VoiceChatApps.Select(a => a.Window.Split(':')[^1]));
+
+                foreach (var app in Settings.Instance.ApplicationAudioCaptures
+                    .Where(a => !string.IsNullOrWhiteSpace(a.Exe) && !capturedExes.Contains(a.Exe))
+                    .DistinctBy(a => a.Exe, StringComparer.OrdinalIgnoreCase))
+                {
+                    TryAddApplicationAudioSource(app.Exe, app.Name, app.Volume);
+                }
+            }
+#endif
+
             // Configure mixers and audio encoders based on setting.
             // If enabled: Track 1 = Full Mix, Tracks 2..6 = per-group isolated (up to 5 groups)
             // If disabled: Track 1 only (Full Mix)
             // Each group shares one isolated track; all voice chat apps form a single "Voice Chat" group.
-            // In GameOnly/GameAndDiscord modes, desktop sources are fallback-only (full mix only).
             var trackGroups = new List<List<Source>>();
             var trackGroupTypes = new List<string>();
             foreach (var micSource in _micSources)
@@ -1217,49 +1714,11 @@ namespace Segra.Backend.Recorder
                 trackGroups.Add([micSource]);
                 trackGroupTypes.Add("input");
             }
-            foreach (var desktopSource in _desktopSources)
-            {
-                trackGroups.Add([desktopSource]);
-                trackGroupTypes.Add("output");
-            }
-            foreach (var (_, processSource) in _processAudioSources)
-            {
-                trackGroups.Add([processSource]);
-                trackGroupTypes.Add("output");
-            }
 
             int voiceChatGroupIndex = -1;
-            if (audioOutputMode != AudioOutputMode.All && GameCaptureSource != null)
+            if (useGameAudio)
             {
-                // Desktop sources are fallback-only: assign to full mix (Track 1) only, no separate tracks.
-                // Mute them here if the game hooked before they were added (the hook event missed them).
-                bool gameAlreadyHooked = GameCaptureSource.IsHooked;
-                foreach (var desktopSource in _desktopSources)
-                {
-                    try
-                    {
-                        desktopSource.AudioMixers = 1u << 0;
-                        desktopSource.IsMuted = gameAlreadyHooked;
-                    }
-                    catch (Exception ex) { Log.Warning($"Failed to set mixer for fallback desktop source: {ex.Message}"); }
-                }
-                if (gameAlreadyHooked)
-                    Log.Information("Muted desktop audio sources (game already hooked before sources were added)");
-
-                // Remove desktop sources from the list that gets separate tracks
-                trackGroups = [];
-                trackGroupTypes = [];
-                foreach (var micSource in _micSources)
-                {
-                    trackGroups.Add([micSource]);
-                    trackGroupTypes.Add("input");
-                }
-                foreach (var (_, processSource) in _processAudioSources)
-                {
-                    trackGroups.Add([processSource]);
-                    trackGroupTypes.Add("output");
-                }
-                trackGroups.Add([GameCaptureSource]);
+                trackGroups.Add([_gameAudioSource!]);
                 trackGroupTypes.Add("output");
 
                 // The voice chat group is reserved even when currently empty so apps launched
@@ -1271,17 +1730,32 @@ namespace Segra.Backend.Recorder
                     trackGroupTypes.Add("output");
                 }
             }
+            else
+            {
+                foreach (var desktopSource in _desktopSources)
+                {
+                    trackGroups.Add([desktopSource]);
+                    trackGroupTypes.Add("output");
+                }
+            }
+
+            int firstAppAudioGroup = trackGroups.Count;
+            foreach (var (_, appSource) in _appAudioSources)
+            {
+                trackGroups.Add([appSource]);
+                trackGroupTypes.Add("output");
+            }
 
             // Build list of device names for encoder naming
             var audioDeviceNames = new List<string>();
             if (Settings.Instance.InputDevices != null)
             {
-                foreach (var device in Settings.Instance.InputDevices.Where(d => !string.IsNullOrEmpty(d.Id)))
+                foreach (var device in Settings.Instance.InputDevices.Where(d => !string.IsNullOrEmpty(d.Id) && !(skipDefaultInput && d.Id == "default")))
                 {
                     audioDeviceNames.Add(device.Name.Replace(" (Default)", "") ?? "Microphone");
                 }
             }
-            if (audioOutputMode == AudioOutputMode.All || GameCaptureSource == null)
+            if (!useGameAudio)
             {
                 if (Settings.Instance.OutputDevices != null)
                 {
@@ -1291,22 +1765,20 @@ namespace Segra.Backend.Recorder
                     }
                 }
             }
-            if (Settings.Instance.ProcessAudioSources != null)
-            {
-                foreach (var process in Settings.Instance.ProcessAudioSources.Where(d => !string.IsNullOrEmpty(d.Id)))
-                    audioDeviceNames.Add(process.Name.Replace(" (Default)", "") ?? "Process Audio");
-            }
-            if (audioOutputMode != AudioOutputMode.All && GameCaptureSource != null)
+            else
             {
                 audioDeviceNames.Add("Game Audio");
                 if (audioOutputMode == AudioOutputMode.GameAndDiscord)
                 {
-                    audioDeviceNames.Add("Voice Chat");
+                    // Named after the voice chat app running at start, if there is just one kind
+                    var voiceApps = _voiceChatSources.Select(v => v.Name.StartsWith("Discord") ? "Discord" : "TeamSpeak").Distinct().ToList();
+                    audioDeviceNames.Add(voiceApps.Count == 1 ? voiceApps[0] : "Voice Chat");
                 }
             }
+            audioDeviceNames.AddRange(_appAudioSources.Select(a => a.Name));
 
             bool separateTracks = Settings.Instance.EnableSeparateAudioTracks;
-            int maxTracks = 6; // OBS supports up to 6 audio tracks
+            int maxTracks = ObsAudioTrackLimit.Value;
             int perSourceTracks = separateTracks ? Math.Min(trackGroups.Count, maxTracks - 1) : 0; // tracks 2..6 for groups
             int trackCount = 1 + perSourceTracks; // Track 1 is always the full mix
 
@@ -1314,7 +1786,7 @@ namespace Segra.Backend.Recorder
             for (int i = 0; i < trackGroups.Count; i++)
             {
                 // Always include Track 1 (bit 0) as a full mix
-                uint mixersMask = 1u << 0;
+                uint mixersMask = !useGameAudio && i >= firstAppAudioGroup ? 0u : 1u;
 
                 // If enabled, give first 5 groups their own isolated tracks on 2..6 (bits 1..5)
                 if (separateTracks && i < (maxTracks - 1))
@@ -1323,7 +1795,7 @@ namespace Segra.Backend.Recorder
                 }
                 else if (separateTracks)
                 {
-                    Log.Warning($"Audio group index {i} exceeds {maxTracks - 1} dedicated tracks. It will be available in the master mix (Track 1) only.");
+                    Log.Warning($"Audio group index {i} exceeds {maxTracks - 1} dedicated tracks.");
                 }
 
                 if (i == voiceChatGroupIndex)
@@ -1363,10 +1835,8 @@ namespace Segra.Backend.Recorder
                 _audioEncoders.Add(audioEncoder);
             }
 
-            // Paths for session recordings and buffer, organized by game
-            string sanitizedGameName = StorageService.SanitizeGameNameForFolder(name);
-            string sessionDir = PathUtils.Combine(Settings.Instance.ContentFolder, FolderNames.Sessions, sanitizedGameName);
-            string bufferDir = PathUtils.Combine(Settings.Instance.ContentFolder, FolderNames.Buffers, sanitizedGameName);
+            string sessionDir = StorageService.GetOutputFolder(PathUtils.Combine(Settings.Instance.ContentFolder, FolderNames.Sessions), name);
+            string bufferDir = StorageService.GetOutputFolder(PathUtils.Combine(Settings.Instance.ContentFolder, FolderNames.Buffers), name);
             if (!Directory.Exists(sessionDir)) Directory.CreateDirectory(sessionDir);
             if (!Directory.Exists(bufferDir)) Directory.CreateDirectory(bufferDir);
 
@@ -1375,7 +1845,7 @@ namespace Segra.Backend.Recorder
             // Configure outputs depending on mode
             if (isReplayBufferMode || isHybridMode)
             {
-                uint bufferTracksMask = (1u << trackCount) - 1u;
+                uint bufferTracksMask = trackCount >= 32 ? uint.MaxValue : (1u << trackCount) - 1u;
 
                 _bufferOutput = new ReplayBuffer("replay_buffer_output", eff.ReplayBufferDuration, eff.ReplayBufferMaxSize);
                 _bufferOutput.SetDirectory(bufferDir);
@@ -1399,7 +1869,7 @@ namespace Segra.Backend.Recorder
             {
                 videoOutputPath = $"{sessionDir}/{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4";
 
-                uint recordTracksMask = (1u << trackCount) - 1u;
+                uint recordTracksMask = trackCount >= 32 ? uint.MaxValue : (1u << trackCount) - 1u;
 
                 // Try Hybrid MP4 (crash-resilient, chapter markers; OBS 30.2+) and fall back to
                 // the plain ffmpeg muxer if this OBS build doesn't register mp4_output. The
@@ -1429,6 +1899,17 @@ namespace Segra.Backend.Recorder
                 _output.Stopped += OnOutputStopped;
             }
 
+            WebcamLayer? webcamLayer = CreateWebcamOutputs(_bufferOutput != null, _output != null, videoOutputPath, eff);
+
+            // Integrations can then end the file at a match end, so saving the matches needs no copying.
+            // The webcam file would need the same cuts, so sessions with a webcam are cut afterwards instead.
+            if (_output != null && webcamLayer == null && splitIntoMatches)
+            {
+                _output.Update(s => s.Set("split_file", true));
+                _fileChangedConnection = _output.ConnectSignal(OutputSignal.FileChanged, OnRecordingFileChanged);
+                _canSplitRecording = true;
+            }
+
             // Overwrite the file name with the hooked executable name if using game hook
             fileName = _hookedExecutableFileName ?? fileName;
 
@@ -1441,15 +1922,30 @@ namespace Segra.Backend.Recorder
                 {
                     string error = _output.LastError ?? "Unknown error";
                     Log.Error($"Failed to start recording: {error}");
+                    if (RetryWithoutHdr(() => StartRecordingCore(name, exePath, startManually, pid, cancel, alwaysOn)) is bool startedInSdr)
+                        return startedInSdr;
+
+                    // Stop the game detection polling loop from retrying until the user switches foreground window
+                    GameDetectionService.PreventRetryRecording = true;
                     Task.Run(() => ShowModal("Recording failed", "Failed to start recording. Check the log for more details.", "error"));
                     Task.Run(() => PlaySound("error"));
                     AppState.Instance.PreRecording = null;
-                    _ = Task.Run(StopRecording);
+                    DisposeRecording();
                     return false;
                 }
 
                 // Set the exact start time for session recording (Full Session has bookmarks)
                 startTime = DateTime.Now;
+
+                // Names the files after a split. Set after starting, or the first file would be renamed too.
+                if (_canSplitRecording)
+                {
+                    _output.Update(s => s
+                        .Set("directory", sessionDir)
+                        .Set("format", "%CCYY-%MM-%DD_%hh-%mm-%ss")
+                        .Set("extension", "mp4")
+                        .Set("allow_spaces", false));
+                }
                 _ = Task.Run(() => PlaySound("start"));
                 hasPlayedStartSound = true;
 
@@ -1462,14 +1958,20 @@ namespace Segra.Backend.Recorder
                 {
                     string error = _bufferOutput.LastError ?? "Unknown error";
                     Log.Error($"Failed to start replay buffer: {error}");
+                    if (_output == null && RetryWithoutHdr(() => StartRecordingCore(name, exePath, startManually, pid, cancel, alwaysOn)) is bool bufferStartedInSdr)
+                        return bufferStartedInSdr;
+                    if (alwaysOn)
+                        return false;
+
+                    GameDetectionService.PreventRetryRecording = true;
                     Task.Run(() => ShowModal("Replay buffer failed", "Failed to start replay buffer. Check the log for more details.", "error"));
                     Task.Run(() => PlaySound("error"));
                     AppState.Instance.PreRecording = null;
-                    _ = Task.Run(StopRecording);
+                    DisposeRecording();
                     return false;
                 }
 
-                if (!hasPlayedStartSound)
+                if (!hasPlayedStartSound && !alwaysOn)
                 {
                     _ = Task.Run(() => PlaySound("start"));
                     hasPlayedStartSound = true;
@@ -1478,23 +1980,53 @@ namespace Segra.Backend.Recorder
                 Log.Information("Replay buffer started successfully");
             }
 
+            StartWebcamOutputs(webcamLayer);
+
+            // The always-on buffer is not a recording: no card, tray state, priority boost or integrations
+            if (alwaysOn)
+            {
+                _alwaysOnBuffer = new Recording()
+                {
+                    StartTime = DateTime.Now,
+                    Game = name,
+                    FileName = fileName,
+                    ExePath = exePath,
+                    AudioTrackNames = actualAudioTrackNames,
+                    AudioTrackTypes = actualAudioTrackTypes,
+                    Webcam = webcamLayer
+                };
+                AppState.Instance.AlwaysOnBufferActive = true;
+                return true;
+            }
+
             AppState.Instance.Recording = new Recording()
             {
                 StartTime = startTime ?? DateTime.Now,
                 Game = name,
                 FilePath = videoOutputPath,
                 FileName = fileName,
-                Pid = pid,
+                Pid = AppState.Instance.PreRecording?.Pid ?? pid, // may have been corrected to the real game PID
                 IsUsingGameHook = IsGameCaptureHooked,
+                IsUsingWindowCapture = IsUsingWindowCapture,
                 ExePath = exePath,
                 CoverImageId = GameUtils.GetCoverImageIdFromExePath(exePath),
                 AudioTrackNames = actualAudioTrackNames,
-                AudioTrackTypes = actualAudioTrackTypes
+                AudioTrackTypes = actualAudioTrackTypes,
+                StartSettings = startSettings,
+                SplitIntoMatches = splitIntoMatches,
+                Webcam = webcamLayer
             };
             AppState.Instance.PreRecording = null;
             _ = MessageService.SendStateToFrontend("OBS Start recording");
 
+            if (GameSettingsService.AddPlayedGame(name, exePath, null))
+            {
+                SettingsService.SaveSettings();
+                _ = MessageService.SendSettingsToFrontend("Added played game");
+            }
+
             RecordingPreviewService.OnRecordingStarted((uint)eff.FrameRate);
+            LiveThumbnailService.OnRecordingStarted(AppState.Instance.Recording);
 
             PlatformServices.Tray.SetRecording(true);
 
@@ -1502,14 +2034,12 @@ namespace Segra.Backend.Recorder
 
             Log.Information("Recording started: " + videoOutputPath);
             GeneralUtils.SetProcessPriority(ProcessPriorityClass.High);
-            if (!isReplayBufferMode)
-            {
-                _ = GameIntegrationService.Start(GameUtils.GetIgdbIdFromExePath(exePath), GameUtils.GetGameNameFromExePath(exePath), exePath);
-            }
+            SetRecordingGpuPriority(true);
+            _ = GameIntegrationService.Start(GameUtils.GetIgdbIdFromExePath(exePath), GameUtils.GetGameNameFromExePath(exePath), exePath);
             return true;
         }
 
-        public static void AddMonitorCapture()
+        public static void AddMonitorCapture(bool warnIfNotFound = true)
         {
             if (_mainScene == null)
             {
@@ -1517,27 +2047,31 @@ namespace Segra.Backend.Recorder
                 return;
             }
 
-            int monitorIndex = ResolveSelectedMonitorIndex(warnIfNotFound: true);
+            int monitorIndex = ResolveSelectedMonitorIndex(warnIfNotFound);
+            _displayMonitorIndex = monitorIndex;
 
 #if WINDOWS
-            var captureMethod = Settings.Instance.DisplayCaptureMethod switch
-            {
-                DisplayCaptureMethod.DXGI => MonitorCaptureMethod.DesktopDuplication,
-                DisplayCaptureMethod.WGC => MonitorCaptureMethod.WindowsGraphicsCapture,
-                _ => MonitorCaptureMethod.Auto
-            };
+            int obsMonitorIndex = ToObsMonitorIndex(monitorIndex);
+            // DXGI captures exclusive fullscreen but only works when OBS's GPU drives the monitor
+            bool useDxgi = IsMonitorOnObsAdapter(obsMonitorIndex);
+            _displaySource = MonitorCapture.FromMonitor(obsMonitorIndex, "display")
+                .SetCaptureMethod(useDxgi ? MonitorCaptureMethod.DesktopDuplication : MonitorCaptureMethod.WindowsGraphicsCapture);
 
-            _displaySource = MonitorCapture.FromMonitor(monitorIndex, "display")
-                .SetCaptureMethod(captureMethod);
-
-            Log.Information($"Display capture added for monitor {monitorIndex} using {Settings.Instance.DisplayCaptureMethod} method");
+            Log.Information(useDxgi
+                ? $"Display capture added for monitor {monitorIndex} using DXGI"
+                : $"Display capture added for monitor {monitorIndex} using WGC (monitor is on another GPU)");
 #else
             // Linux: on X11 use OBS's xshm screen capture. The PipeWire desktop-portal source is
             // Wayland-oriented and yields black frames on X11, so only use it when actually on Wayland.
             bool isWayland = !string.IsNullOrEmpty(Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
             if (isWayland)
             {
-                _displaySource = MonitorCapture.FromMonitor(monitorIndex, "display");
+                // The portal picks the screen; the last restore token lets it skip its picker (see SavePortalRestoreToken)
+                using var portalSettings = new ObsKit.NET.Core.Settings();
+                portalSettings.Set("ShowCursor", true);
+                if (!string.IsNullOrEmpty(Settings.Instance.PipeWireRestoreToken))
+                    portalSettings.Set("RestoreToken", Settings.Instance.PipeWireRestoreToken);
+                _displaySource = new Source(MonitorCapture.LinuxTypeId, "display", portalSettings);
                 Log.Information($"Display capture added for monitor {monitorIndex} using PipeWire (portal)");
             }
             else
@@ -1557,6 +2091,93 @@ namespace Segra.Backend.Recorder
             _displayItem = _mainScene.AddSource(_displaySource);
         }
 
+#if WINDOWS
+        // OBSKit numbers monitors in EnumDisplayMonitors order, which can differ from AppState.Displays
+        private static int ToObsMonitorIndex(int displayIndex)
+        {
+            var displays = AppState.Instance.Displays;
+            if (displays == null || displayIndex < 0 || displayIndex >= displays.Count)
+                return displayIndex;
+
+            string deviceId = displays[displayIndex].DeviceId;
+            var monitor = MonitorCapture.AvailableMonitors
+                .FirstOrDefault(m => string.Equals(m.DeviceId, deviceId, StringComparison.OrdinalIgnoreCase));
+            return monitor?.Index ?? displayIndex;
+        }
+
+        private static bool IsMonitorOnObsAdapter(int obsMonitorIndex)
+        {
+            var monitor = MonitorCapture.AvailableMonitors.FirstOrDefault(m => m.Index == obsMonitorIndex);
+            if (monitor == null) return true;
+
+            // Hybrid laptops also list the iGPU's panel under the dGPU, so compare the GPU that actually drives it.
+            // libobs always runs on adapter 0.
+            long? monitorLuid = DisplayConfigService.GetDisplayAdapterLuid(monitor.DeviceId);
+            long? obsLuid = DisplayConfigService.GetDxgiAdapterLuid(0);
+            return monitorLuid == null || obsLuid == null || monitorLuid == obsLuid;
+        }
+#endif
+
+#if !WINDOWS
+        // The portal, not xrandr, decides which screen is shared, so size the canvas from the stream.
+        // It has a size once a screen is picked (right away with a restore token), before any output starts.
+        // Returns false when a stop or exit cancelled the start during the wait.
+        private static bool FitCanvasToPortalScreen(EffectiveRecordingSettings eff, CancellationToken cancel)
+        {
+            var source = _displaySource;
+            // Without a ScreenCast portal the source type isn't registered and never gets a size
+            if (source?.TypeId != MonitorCapture.LinuxTypeId || source.DisplayName == null) return true;
+
+            var waited = Stopwatch.StartNew();
+            while (source.Width == 0 && waited.Elapsed < TimeSpan.FromSeconds(30) && !_portalFailed && !cancel.IsCancellationRequested && !_isExiting)
+                cancel.WaitHandle.WaitOne(100);
+
+            if (cancel.IsCancellationRequested || _isExiting)
+            {
+                Log.Information("Recording cancelled while waiting for the share dialog");
+                return false;
+            }
+
+            uint width = source.Width, height = source.Height;
+            if (width == 0 || height == 0)
+            {
+                Log.Information(_portalFailed
+                    ? "Screen sharing was declined or failed; recording without video"
+                    : $"No screen picked in the share dialog yet; recording at {_currentBaseWidth}x{_currentBaseHeight}");
+                return true;
+            }
+
+            // Saved now so a crash during the recording can't lose the pick
+            SavePortalRestoreToken(source);
+            if (width == _currentBaseWidth && height == _currentBaseHeight) return true;
+
+            ResetVideoSettings(out _, customFps: (uint)eff.FrameRate, customOutputWidth: width, customOutputHeight: height, customResolution: eff.Resolution, encoderId: GetActiveEncoderId(eff));
+            _displayItem?.SetBounds(ObsBoundsType.ScaleInner, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
+            Log.Information($"Canvas set to the shared screen's {width}x{height}");
+            return true;
+        }
+
+        // The portal gives the source a restore token once a screen is picked; passing it back next time skips the picker
+        private static void SavePortalRestoreToken(Source source)
+        {
+            try
+            {
+                using var sourceSettings = source.GetSettings();
+                string? token = sourceSettings.GetString("RestoreToken");
+                if (!string.IsNullOrEmpty(token) && token != Settings.Instance.PipeWireRestoreToken)
+                {
+                    Settings.Instance.PipeWireRestoreToken = token;
+                    SettingsService.SaveSettings(suppressLog: true);
+                    _ = MessageService.SendSettingsToFrontend("Screen picked");
+                }
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to save the screen-share restore token: {ex.Message}");
+            }
+        }
+#endif
+
         /// <summary>
         /// Switches the live display capture to the selected monitor in place (keeping the source and its
         /// scene-item bounds), so a mid-recording monitor change has no gap. No-op if no display source is
@@ -1570,10 +2191,21 @@ namespace Segra.Backend.Recorder
                 return;
             }
 
+            if (_displayFollowsGame)
+            {
+                Log.Information("Monitor selection changed but this recording follows the game's monitor; it applies to manual recordings.");
+                return;
+            }
+
             int monitorIndex = ResolveSelectedMonitorIndex(warnIfNotFound: true);
             if (_displaySource is MonitorCapture monitorCapture)
             {
+#if WINDOWS
+                monitorCapture.SetMonitor(ToObsMonitorIndex(monitorIndex));
+#else
                 monitorCapture.SetMonitor(monitorIndex);
+#endif
+                _displayMonitorIndex = monitorIndex;
                 Log.Information($"Updated live display capture to monitor {monitorIndex}");
             }
             else
@@ -1584,13 +2216,54 @@ namespace Segra.Backend.Recorder
         }
 
         /// <summary>
+        /// Points the display fallback at the game window's monitor; keeps the selected display if it can't be resolved.
+        /// </summary>
+        private static void FollowGameMonitor(IntPtr gameWindow)
+        {
+#if WINDOWS
+            if (_displaySource is not MonitorCapture monitorCapture) return;
+
+            try
+            {
+                string? deviceId = DisplayService.GetDeviceIdForWindow(gameWindow);
+                if (deviceId == null) return;
+
+                int index = AppState.Instance.Displays.FindIndex(d => d.DeviceId == deviceId);
+                if (index < 0) return;
+
+                _displayFollowsGame = true;
+                if (index == _displayMonitorIndex) return;
+
+                monitorCapture.SetMonitor(ToObsMonitorIndex(index));
+                _displayMonitorIndex = index;
+                Log.Information($"Display capture switched to monitor {index} (the game's monitor)");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to follow the game's monitor: {ex.Message}");
+            }
+#endif
+        }
+
+        private static (uint Width, uint Height)? GetSelectedDisplaySize()
+        {
+            var displays = AppState.Instance.Displays;
+            int index = ResolveSelectedMonitorIndex(warnIfNotFound: false);
+            if (displays == null || index >= displays.Count)
+                return null;
+
+            var display = displays[index];
+            return display.Width > 0 && display.Height > 0 ? ((uint)display.Width, (uint)display.Height) : null;
+        }
+
+        /// <summary>
         /// Resolves the monitor index to capture from the selected display setting, falling back to the
-        /// first monitor when no display is selected or the selected one can't be found.
+        /// primary monitor when no display is selected or the selected one can't be found.
         /// </summary>
         private static int ResolveSelectedMonitorIndex(bool warnIfNotFound)
         {
             if (Settings.Instance.SelectedDisplay == null)
-                return 0;
+                return PrimaryDisplayIndex();
 
             int? foundIndex = AppState.Instance.Displays
                 .Select((d, i) => new { Display = d, Index = i })
@@ -1602,14 +2275,20 @@ namespace Segra.Backend.Recorder
                 return foundIndex.Value;
 
             if (warnIfNotFound)
-                _ = MessageService.ShowModal("Display recording", "Could not find selected display. Defaulting to first automatically detected display.", "warning");
+                _ = MessageService.ShowModal("Display recording", "Could not find selected display. Defaulting to the primary display.", "warning");
 
-            return 0;
+            return PrimaryDisplayIndex();
+        }
+
+        private static int PrimaryDisplayIndex()
+        {
+            int index = AppState.Instance.Displays?.FindIndex(d => d.IsPrimary) ?? -1;
+            return index >= 0 ? index : 0;
         }
 
         /// <summary>
         /// Resolves the device id of the display that will be captured, mirroring the selection
-        /// AddMonitorCapture makes (the selected display if found, otherwise the first display).
+        /// AddMonitorCapture makes (the selected display if found, otherwise the primary display).
         /// Used to decide whether to record in HDR.
         /// </summary>
 #if WINDOWS
@@ -1626,7 +2305,7 @@ namespace Segra.Backend.Recorder
                     return match.DeviceId;
             }
 
-            return displays[0].DeviceId;
+            return displays[PrimaryDisplayIndex()].DeviceId;
         }
 
         /// <summary>
@@ -1636,7 +2315,7 @@ namespace Segra.Backend.Recorder
         /// HDR, since otherwise the game's monitor can't change the decision and waiting would delay
         /// the recording for nothing. Falls back to the captured display if the window never appears.
         /// </summary>
-        private static string? ResolveGameHdrTargetDeviceId()
+        private static string? ResolveGameHdrTargetDeviceId(CancellationToken cancel)
         {
             string? fallbackDeviceId = GetCaptureTargetDeviceId();
 
@@ -1650,7 +2329,7 @@ namespace Segra.Backend.Recorder
                 Log.Information("HDR detection: displays disagree on HDR; waiting up to {TimeoutMs}ms for the game window to determine its monitor.", attempts * delayMs);
 
             string? windowDeviceId = DisplayService.GetDeviceIdForWindow(
-                WindowUtils.TryGetPreRecordingWindowHandle(maxAttempts: attempts, delayMs: delayMs));
+                WindowUtils.TryGetPreRecordingWindowHandle(maxAttempts: attempts, delayMs: delayMs, cancel: cancel));
 
             if (windowDeviceId != null)
                 return windowDeviceId;
@@ -1670,8 +2349,8 @@ namespace Segra.Backend.Recorder
             if (displays == null || displays.Count < 2)
                 return false;
 
-            bool fallbackHdr = HdrDetectionService.IsDisplayHdrActive(fallbackDeviceId);
-            return displays.Any(d => HdrDetectionService.IsDisplayHdrActive(d.DeviceId) != fallbackHdr);
+            bool fallbackHdr = DisplayConfigService.IsDisplayHdrActive(fallbackDeviceId);
+            return displays.Any(d => DisplayConfigService.IsDisplayHdrActive(d.DeviceId) != fallbackHdr);
         }
 #endif
 
@@ -1741,315 +2420,456 @@ namespace Segra.Backend.Recorder
             }
         }
 
-        public static async Task StopRecording()
+        // expectedPid: skip the stop if the tracked recording has since moved to a different PID.
+        // userRequested: a user or exit stop, which also cancels a start still waiting for its game window.
+        public static async Task StopRecording(int? expectedPid = null, bool userRequested = false)
         {
-            // Prevent race conditions when multiple callers try to stop recording simultaneously
-            await _stopRecordingSemaphore.WaitAsync();
+            if (userRequested)
+            {
+                // Game recordings only; the still-focused game shouldn't restart until the foreground window changes
+                if (AppState.Instance.PreRecording != null || AppState.Instance.Recording?.Pid != null)
+                    GameDetectionService.PreventRetryRecording = true;
+                CancelPendingStart();
+            }
+
+            Recording? session = null;
+            bool discardSession = false;
             try
             {
-                // Check if already stopping or stopped
-                if (_isStoppingOrStopped)
+                // Prevent race conditions when multiple callers try to stop recording simultaneously
+                await _recorderLock.WaitAsync();
+                try
                 {
-                    Log.Information("StopRecording called but already stopping or stopped.");
-                    return;
-                }
-
-                // Mark as stopping to prevent concurrent stop attempts
-                _isStoppingOrStopped = true;
-
-                GeneralUtils.SetProcessPriority(ProcessPriorityClass.Normal);
-
-                RecordingPreviewService.OnRecordingStopped();
-
-                StopGameCaptureHookTimeoutTimer();
-                StopDiskSpaceMonitor();
-
-                // Use the same effective recording mode that StartRecording used (per-game override aware),
-                // falling back to the global setting if no recording is active.
-                RecordingMode effectiveMode = _activeEffectiveSettings?.RecordingMode ?? Settings.Instance.RecordingMode;
-                bool effectiveDiscard = _activeEffectiveSettings?.DiscardSessionsWithoutBookmarks ?? Settings.Instance.DiscardSessionsWithoutBookmarks;
-                bool discardSessionAfterHighlights = Settings.Instance.DiscardSessionAfterHighlights;
-                bool isReplayBufferMode = effectiveMode == RecordingMode.Buffer;
-                bool isHybridMode = effectiveMode == RecordingMode.Hybrid;
-                string? sessionContentId = null;
-                string? sessionFilePath = AppState.Instance.Recording?.FilePath;
-
-                if (isReplayBufferMode && _bufferOutput != null)
-                {
-                    // Let an in-flight replay save finish before stopping the buffer.
-                    await WaitForInFlightReplaySaveAsync();
-
-                    // Stop replay buffer
-                    Log.Information("Stopping replay buffer...");
-                    bool successfullyStopped = _bufferOutput.Stop(waitForCompletion: true, timeoutMs: 30000);
-
-                    if (successfullyStopped)
+                    // Check if already stopping or stopped (the always-on buffer is not a recording to stop)
+                    if (_isStoppingOrStopped || _alwaysOnBuffer != null)
                     {
-                        Log.Information("Replay buffer stopped.");
-                        // Small delay just to be sure
-                        Thread.Sleep(200);
-                    }
-                    else
-                    {
-                        Log.Warning("Replay buffer did not stop within timeout. Forcing stop.");
-                        _bufferOutput.ForceStop();
-                        Thread.Sleep(500); // Brief wait after force stop
+                        Log.Information("StopRecording called but already stopping or stopped.");
+                        return;
                     }
 
-                    DisposeOutput();
-                    DisposeSources();
-                    DisposeEncoders();
+                    if (expectedPid.HasValue)
+                    {
+                        int? currentPid = AppState.Instance.Recording?.Pid ?? AppState.Instance.PreRecording?.Pid;
+                        if (currentPid.HasValue && currentPid.Value != expectedPid.Value)
+                        {
+                            Log.Information($"StopRecording({expectedPid}) skipped: recording is now tracking PID {currentPid}.");
+                            return;
+                        }
+                    }
 
-                    PlatformServices.Tray.SetRecording(false);
+                    // Mark as stopping to prevent concurrent stop attempts
+                    _isStoppingOrStopped = true;
 
-                    Log.Information("Replay buffer stopped and disposed.");
+                    GeneralUtils.SetProcessPriority(ProcessPriorityClass.Normal);
+                    SetRecordingGpuPriority(false);
 
-                    _ = GameIntegrationService.Shutdown();
+                    RecordingPreviewService.OnRecordingStopped();
 
-                    // Reload content list
-                    await SettingsService.LoadContentFromFolderIntoState(false);
-                }
-                else if (!isReplayBufferMode && !isHybridMode && _output != null)
-                {
-                    // Stop standard recording
-                    if (AppState.Instance.Recording != null)
+                    StopGameCaptureHookTimeoutTimer();
+                    StopCaptureFallbackMonitor();
+                    StopDiskSpaceMonitor();
+
+                    Recording? recording = AppState.Instance.Recording;
+                    session = recording?.FilePath != null ? recording : null;
+                    discardSession = _activeEffectiveSettings?.DiscardSessionsWithoutBookmarks ?? Settings.Instance.DiscardSessionsWithoutBookmarks;
+
+                    if (session != null)
+                        AppState.Instance.BeginFinishingRecording();
+                    if (recording != null)
                         AppState.Instance.UpdateRecordingEndTime(DateTime.Now);
 
-                    Log.Information("Stopping recording...");
-                    bool successfullyStopped = _output.Stop(waitForCompletion: true, timeoutMs: 30000);
-
-                    if (successfullyStopped)
+                    try
                     {
-                        Log.Information("Recording stopped.");
-                        // Small delay just to be sure
-                        Thread.Sleep(200);
+                        if (_bufferOutput != null)
+                        {
+                            // Let an in-flight replay save finish before stopping the buffer.
+                            await WaitForInFlightReplaySaveAsync();
+                            StopOutput(_bufferOutput, "replay buffer");
+                        }
+                        BeginStopWebcamRecording();
+                        StopOutput(_output, "recording");
+                        StopWebcamOutputs();
                     }
-                    else
+                    catch (Exception ex)
                     {
-                        Log.Warning("Recording did not stop within timeout. Forcing stop.");
-                        _output.ForceStop();
-                        Thread.Sleep(500); // Brief wait after force stop
+                        Log.Error(ex, "Failed to stop the recording outputs");
                     }
 
-                    DisposeOutput();
-                    DisposeSources();
-                    DisposeEncoders();
-
+                    DisposeRecording();
                     PlatformServices.Tray.SetRecording(false);
-
-                    Log.Information("Recording stopped and disposed.");
-
                     _ = GameIntegrationService.Shutdown();
 
-                    // Might be null or empty if the recording failed to start
-                    if (AppState.Instance.Recording != null && AppState.Instance.Recording.FilePath != null)
-                    {
-                        // Check if we should discard the session due to no manual bookmarks
-                        bool hasManualBookmarks = AppState.Instance.Recording.Bookmarks.Any(b => b.Type == BookmarkType.Manual);
-                        bool hasHighlightBookmarks = AppState.Instance.Recording.Bookmarks.Any(b => b.Type.IncludeInHighlight());
-                        bool deferDiscardUntilHighlights = discardSessionAfterHighlights &&
-                            Settings.Instance.EnableAi &&
-                            Settings.Instance.AutoGenerateHighlights &&
-                            hasHighlightBookmarks;
-                        if (effectiveDiscard && !hasManualBookmarks && !deferDiscardUntilHighlights)
-                        {
-                            Log.Information("Discarding session recording without manual bookmarks");
-                            try
-                            {
-                                if (File.Exists(AppState.Instance.Recording.FilePath))
-                                {
-                                    File.Delete(AppState.Instance.Recording.FilePath);
-                                    Log.Information($"Deleted video file: {AppState.Instance.Recording.FilePath}");
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Log.Warning($"Failed to delete discarded session file: {ex.Message}");
-                            }
-                        }
-                        else
-                        {
-                            // Ensure file is fully written to disk/network before thumbnail generation
-                            await EnsureFileReady(AppState.Instance.Recording.FilePath!);
-
-                            int? igdbId = !string.IsNullOrEmpty(AppState.Instance.Recording.ExePath)
-                                ? GameUtils.GetIgdbIdFromExePath(AppState.Instance.Recording.ExePath)
-                                : null;
-                            sessionContentId = await ContentService.CreateMetadataFile(AppState.Instance.Recording.FilePath!, Content.ContentType.Session, AppState.Instance.Recording.Game, AppState.Instance.Recording.Bookmarks, igdbId: igdbId, audioTrackNames: AppState.Instance.Recording.AudioTrackNames, audioTrackTypes: AppState.Instance.Recording.AudioTrackTypes, gameExePath: AppState.Instance.Recording.ExePath);
-                            await ContentService.CreateThumbnail(AppState.Instance.Recording.FilePath!, Content.ContentType.Session, sessionContentId);
-                            await ContentService.CreateWaveformFile(AppState.Instance.Recording.FilePath!, Content.ContentType.Session, sessionContentId);
-
-                            Log.Information($"Recording details:");
-                            Log.Information($"Start Time: {AppState.Instance.Recording.StartTime}");
-                            Log.Information($"End Time: {AppState.Instance.Recording.EndTime}");
-                            Log.Information($"Duration: {AppState.Instance.Recording.Duration}");
-                            Log.Information($"File Path: {AppState.Instance.Recording.FilePath}");
-                        }
-                    }
-
-                    await SettingsService.LoadContentFromFolderIntoState(false);
-                }
-                else if (isHybridMode)
-                {
-                    if (AppState.Instance.Recording != null)
-                        AppState.Instance.UpdateRecordingEndTime(DateTime.Now);
-
-                    // Stop replay buffer first if running
-                    if (_bufferOutput != null)
-                    {
-                        // Let an in-flight replay save finish before stopping the buffer.
-                        await WaitForInFlightReplaySaveAsync();
-
-                        Log.Information("Hybrid: Stopping replay buffer...");
-                        bool successfullyStopped = _bufferOutput.Stop(waitForCompletion: true, timeoutMs: 30000);
-
-                        if (successfullyStopped)
-                        {
-                            Log.Information("Hybrid: Replay buffer stopped.");
-                            // Small delay just to be sure
-                            Thread.Sleep(200);
-                        }
-                        else
-                        {
-                            Log.Warning("Hybrid: Replay buffer did not stop within timeout. Forcing stop.");
-                            _bufferOutput.ForceStop();
-                            Thread.Sleep(500);
-                        }
-                    }
-
-                    // Stop session recording
-                    if (_output != null)
-                    {
-                        Log.Information("Hybrid: Stopping recording...");
-                        bool successfullyStopped = _output.Stop(waitForCompletion: true, timeoutMs: 30000);
-
-                        if (successfullyStopped)
-                        {
-                            Log.Information("Hybrid: Recording stopped.");
-                            // Small delay just to be sure
-                            Thread.Sleep(200);
-                        }
-                        else
-                        {
-                            Log.Warning("Hybrid: Recording did not stop within timeout. Forcing stop.");
-                            _output.ForceStop();
-                            Thread.Sleep(500);
-                        }
-                    }
-
-                    DisposeOutput();
-                    DisposeSources();
-                    DisposeEncoders();
-
-                    PlatformServices.Tray.SetRecording(false);
-
-                    Log.Information("Hybrid: All outputs stopped and disposed.");
-
-                    _ = GameIntegrationService.Shutdown();
-
-                    if (AppState.Instance.Recording != null && AppState.Instance.Recording.FilePath != null)
-                    {
-                        // Check if we should discard the session due to no manual bookmarks
-                        bool hasManualBookmarks = AppState.Instance.Recording.Bookmarks.Any(b => b.Type == BookmarkType.Manual);
-                        bool hasHighlightBookmarks = AppState.Instance.Recording.Bookmarks.Any(b => b.Type.IncludeInHighlight());
-                        bool deferDiscardUntilHighlights = discardSessionAfterHighlights &&
-                            Settings.Instance.EnableAi &&
-                            Settings.Instance.AutoGenerateHighlights &&
-                            hasHighlightBookmarks;
-                        if (effectiveDiscard && !hasManualBookmarks && !deferDiscardUntilHighlights)
-                        {
-                            Log.Information("Hybrid: Discarding session recording without manual bookmarks");
-                            try
-                            {
-                                if (File.Exists(AppState.Instance.Recording.FilePath))
-                                {
-                                    File.Delete(AppState.Instance.Recording.FilePath);
-                                    Log.Information($"Deleted video file: {AppState.Instance.Recording.FilePath}");
-                                }
-                            }
-                            catch (Exception ex)
-                            {
-                                Log.Warning($"Failed to delete discarded session file: {ex.Message}");
-                            }
-                        }
-                        else
-                        {
-                            // Ensure file is fully written to disk/network before thumbnail generation
-                            await EnsureFileReady(AppState.Instance.Recording.FilePath!);
-
-                            int? igdbId = !string.IsNullOrEmpty(AppState.Instance.Recording.ExePath)
-                                ? GameUtils.GetIgdbIdFromExePath(AppState.Instance.Recording.ExePath)
-                                : null;
-                            sessionContentId = await ContentService.CreateMetadataFile(AppState.Instance.Recording.FilePath!, Content.ContentType.Session, AppState.Instance.Recording.Game, AppState.Instance.Recording.Bookmarks, igdbId: igdbId, audioTrackNames: AppState.Instance.Recording.AudioTrackNames, audioTrackTypes: AppState.Instance.Recording.AudioTrackTypes, gameExePath: AppState.Instance.Recording.ExePath);
-                            await ContentService.CreateThumbnail(AppState.Instance.Recording.FilePath!, Content.ContentType.Session, sessionContentId);
-                            await ContentService.CreateWaveformFile(AppState.Instance.Recording.FilePath!, Content.ContentType.Session, sessionContentId);
-                        }
-                    }
-
-                    await SettingsService.LoadContentFromFolderIntoState(false);
-                }
-                else
-                {
-                    DisposeOutput();
-                    DisposeSources();
-                    DisposeEncoders();
                     AppState.Instance.Recording = null;
                     AppState.Instance.PreRecording = null;
+                    Log.Information("Recording stopped and disposed.");
                 }
-
-                await StorageService.EnsureStorageBelowLimit();
-
-                // Reset hooked executable file name and captured dimensions
-                _hookedExecutableFileName = null;
-                CapturedWindowWidth = null;
-                CapturedWindowHeight = null;
-                _isHdrRecording = false;
-                _hdrEncoderId = null;
-                _activeEffectiveSettings = null;
-
-                // If the recording ends before it started, don't do anything
-                if (AppState.Instance.Recording == null || (!isReplayBufferMode && AppState.Instance.Recording.FilePath == null))
+                finally
                 {
-                    AppState.Instance.PreRecording = null;
-                    return;
+                    _recorderLock.Release();
+                    SyncAlwaysOnBuffer();
                 }
 
-                // Get the bookmarks before nullifying the recording
-                List<Bookmark> bookmarks = AppState.Instance.Recording.Bookmarks;
-
-                // Reset the recording and pre-recording
-                AppState.Instance.Recording = null;
-                AppState.Instance.PreRecording = null;
-
-                // If the recording is not a replay buffer recording, AI is enabled and auto generate highlights is enabled -> analyze the video!
-                if (Settings.Instance.EnableAi && Settings.Instance.AutoGenerateHighlights && !isReplayBufferMode && sessionContentId != null && sessionFilePath != null && bookmarks.Any(b => b.Type.IncludeInHighlight()))
-                {
-                    _ = CreateHighlightAndMaybeDiscardSession(sessionContentId, sessionFilePath, discardSessionAfterHighlights);
-                }
+                await FinishStoppedRecording(session, discardSession);
             }
             finally
             {
-                _stopRecordingSemaphore.Release();
+                if (session != null)
+                    AppState.Instance.EndFinishingRecording();
             }
         }
 
-        private static async Task CreateHighlightAndMaybeDiscardSession(string contentId, string filePath, bool discardSessionAfterHighlights)
+        // Runs outside the recorder lock so a new recording can start meanwhile
+        // The stopped session while it is being saved, so its card can still open it
+        internal static Recording? FinishingSession { get; private set; }
+
+        private static async Task FinishStoppedRecording(Recording? session, bool discardSession)
         {
-            var result = await AiService.CreateHighlight(contentId);
-
-            if (!discardSessionAfterHighlights)
+            using var work = BackgroundWork.Begin();
+            await _finishLock.WaitAsync();
+            FinishingSession = session;
+            try
             {
+                // Saved sessions with their bookmarks, for auto highlights
+                var savedSessions = new List<MatchSplitService.SplitSession>();
+                if (session != null)
+                {
+                    string filePath = session.FilePath!;
+
+                    // Check if we should discard the session due to no manual bookmarks
+                    bool hasManualBookmarks = session.Bookmarks.Any(b => b.Type == BookmarkType.Manual);
+#if WINDOWS
+                    // A game that closed hands over its timeline markers a few seconds later, they correct the bookmarks
+                    await SteamTimelineService.BeforeSaving(session, wait: !discardSession || hasManualBookmarks);
+#endif
+                    if (discardSession && !hasManualBookmarks && !MatchSplitService.ShouldKeepForHighlights(session.Bookmarks))
+                    {
+                        Log.Information("Discarding session recording without manual bookmarks");
+                        await MatchSplitService.DiscardUnsavedFilesAsync(session);
+                    }
+                    else
+                    {
+                        // Ensure file is fully written to disk/network before thumbnail generation
+                        // After a split, FilePath is the first file, which is already saved
+                        await EnsureFileReady(session.CurrentFile.Path ?? filePath);
+
+                        int? igdbId = !string.IsNullOrEmpty(session.ExePath)
+                            ? GameUtils.GetIgdbIdFromExePath(session.ExePath)
+                            : null;
+                        WebcamLayer? webcam = await FinishWebcamLayer(session.Webcam, session.Webcam?.FilePath, filePath);
+                        // A recording that was split while recording is always saved per file
+                        var matchSessions = session.SplitIntoMatches || session.GetFiles().Count > 1
+                            ? await MatchSplitService.SplitAsync(session, filePath, webcam, igdbId, keepOnlyBookmarked: discardSession)
+                            : null;
+                        if (matchSessions != null)
+                        {
+                            savedSessions.AddRange(matchSessions);
+                        }
+                        else
+                        {
+                            string? sessionContentId = await ContentService.CreateMetadataFile(filePath, Content.ContentType.Session, session.Game, session.Bookmarks, igdbId: igdbId, audioTrackNames: session.AudioTrackNames, audioTrackTypes: session.AudioTrackTypes, gameExePath: session.ExePath, webcam: webcam, matches: session.GetMatches());
+                            if (sessionContentId == null)
+                                ContentService.DeleteWebcamFile(webcam?.FilePath);
+                            else
+                                savedSessions.Add(new(sessionContentId, session.Bookmarks));
+                            await ContentService.CreateThumbnail(filePath, Content.ContentType.Session, sessionContentId);
+                            // Decoding a long session's audio takes seconds, so it doesn't hold up the finishing state
+                            var waveformWork = BackgroundWork.Begin();
+                            string? waveformId = sessionContentId;
+                            _ = Task.Run(async () =>
+                            {
+                                using (waveformWork)
+                                    await ContentService.CreateWaveformFile(filePath, Content.ContentType.Session, waveformId);
+                            });
+                        }
+
+                        Log.Information($"Recording details:");
+                        Log.Information($"Start Time: {session.StartTime}");
+                        Log.Information($"End Time: {session.EndTime}");
+                        Log.Information($"Duration: {session.Duration}");
+                        Log.Information($"File Path: {filePath}");
+                    }
+                }
+
+                await SettingsService.LoadContentFromFolderIntoState(false);
+                await StorageService.EnsureStorageBelowLimit();
+                await StorageService.DeleteExpiredContent();
+
+                MatchSplitService.CreateHighlights(savedSessions);
+            }
+            finally
+            {
+                FinishingSession = null;
+                _finishLock.Release();
+            }
+        }
+
+        private static void StopOutput(Output? output, string name)
+        {
+            if (output == null)
                 return;
+
+            Log.Information($"Stopping {name}...");
+            if (!output.Stop(waitForCompletion: true, timeoutMs: 30000))
+            {
+                Log.Warning($"Stopping {name} timed out after 30s, forcing stop.");
+                output.ForceStop();
+            }
+        }
+
+        // Caller holds _recorderLock.
+        private static void DisposeRecording()
+        {
+            DisposeOutput();
+            DisposeSources();
+            DisposeEncoders();
+            _isStoppingOrStopped = true;
+            _activeEffectiveSettings = null;
+            _isHdrRecording = false;
+            _hdrEncoderId = null;
+#if WINDOWS
+            _isHdrDisplay = false;
+#endif
+            _hookedExecutableFileName = null;
+            CapturedWindowWidth = null;
+            CapturedWindowHeight = null;
+            ResetVideoToIdle();
+        }
+
+        // Null when the failed start wasn't in HDR, otherwise whether the SDR retry started
+        private static bool? RetryWithoutHdr(Func<bool> start)
+        {
+            if (!_isHdrRecording || _hdrEncoderId == null)
+                return null;
+
+            string encoderId = _hdrEncoderId;
+            Log.Warning($"Output failed to start with HDR encoder '{encoderId}'; retrying in SDR.");
+            _hdrStartFailedEncoders.Add(encoderId);
+            DisposeRecording();
+
+            bool started = false;
+            try
+            {
+                started = start();
+                return started;
+            }
+            finally
+            {
+                // Failing in SDR as well means HDR wasn't the cause
+                if (!started)
+                    _hdrStartFailedEncoders.Remove(encoderId);
+            }
+        }
+
+        /// <summary>
+        /// Brings the always-on buffer in line with its setting: running while nothing records, restarted
+        /// when its configuration changes. A failed buffer is only retried after the configuration
+        /// changes, a recording has run or the setting is toggled. Safe to call from anywhere.
+        /// </summary>
+        public static void SyncAlwaysOnBuffer()
+        {
+            // Nothing to do while it's off or a recording runs, unless it is running or has a failed start to forget
+            bool idle = AppState.Instance.Recording == null && AppState.Instance.PreRecording == null;
+            if (_alwaysOnBuffer == null && _alwaysOnBufferKey == null && !(Settings.Instance.AlwaysOnReplayBuffer && idle))
+                return;
+
+            _ = Task.Run(async () =>
+            {
+                await _recorderLock.WaitAsync();
+                try
+                {
+                    bool wanted = Settings.Instance.AlwaysOnReplayBuffer && IsInitialized && !_isExiting
+                        && !RecorderHealthService.IsRecorderLost && !IsHeldForSleep
+                        && AppState.Instance.Recording == null && AppState.Instance.PreRecording == null;
+
+                    if (_alwaysOnBuffer != null)
+                    {
+                        if (wanted && GetAlwaysOnBufferKey() == _alwaysOnBufferKey)
+                            return;
+
+                        StopAlwaysOnBufferCore();
+                    }
+
+                    if (!wanted)
+                    {
+                        _alwaysOnBufferKey = null;
+                        return;
+                    }
+
+                    string key = GetAlwaysOnBufferKey();
+                    if (key == _alwaysOnBufferKey || _output != null || _bufferOutput != null)
+                        return;
+
+                    Log.Information("Starting always-on replay buffer");
+                    _alwaysOnBufferKey = key;
+                    try
+                    {
+                        if (StartRecordingCore("Manual Recording", "Unknown", startManually: true, pid: null, cancel: CancellationToken.None, alwaysOn: true))
+                            return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Error(ex, "Failed to start the always-on replay buffer");
+                        if (ex is ObsKit.NET.Exceptions.ObsVideoResetException)
+                            RecorderHealthService.MarkRecorderLost(ex.Message);
+                    }
+
+                    DisposeAlwaysOnBuffer();
+                }
+                catch (Exception ex)
+                {
+                    Log.Error(ex, "Failed to update the always-on replay buffer");
+                }
+                finally
+                {
+                    _recorderLock.Release();
+                }
+            });
+        }
+
+        // Caller holds _recorderLock. A failed buffer keeps its key so it isn't restarted as is.
+        private static void StopAlwaysOnBufferCore(bool failed = false)
+        {
+            if (!failed)
+                _alwaysOnBufferKey = null;
+
+            if (_alwaysOnBuffer == null)
+                return;
+
+            Log.Information("Stopping always-on replay buffer");
+            _alwaysOnBuffer = null;
+            _isStoppingOrStopped = true;
+            try
+            {
+                WaitForInFlightReplaySaveAsync().GetAwaiter().GetResult();
+                if (_bufferOutput?.Stop(waitForCompletion: true, timeoutMs: 30000) == false)
+                    _bufferOutput.ForceStop();
+                StopWebcamOutputs();
+            }
+            finally
+            {
+                DisposeAlwaysOnBuffer();
+            }
+        }
+
+        private static void DisposeAlwaysOnBuffer()
+        {
+            DisposeRecording();
+            _alwaysOnBuffer = null;
+            AppState.Instance.AlwaysOnBufferActive = false;
+        }
+
+        private static async Task StopFailedAlwaysOnBuffer(Recording failed)
+        {
+            // A buffer that ran for a while likely hit something transient (e.g. a GPU reset), so it gets
+            // one retry; one that fails soon after starting stays off until something changes.
+            bool retry = DateTime.Now - failed.StartTime > TimeSpan.FromMinutes(5);
+
+            await _recorderLock.WaitAsync();
+            try
+            {
+                if (_alwaysOnBuffer != failed)
+                    return;
+
+                StopAlwaysOnBufferCore(failed: !retry);
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to stop the always-on replay buffer");
+            }
+            finally
+            {
+                _recorderLock.Release();
             }
 
-            if (result != HighlightCreationResult.Created)
+            if (retry)
             {
-                Log.Information("Keeping session recording because highlight generation did not complete successfully. Result: {Result}", result);
-                return;
+                await Task.Delay(TimeSpan.FromSeconds(30));
+                SyncAlwaysOnBuffer();
             }
+        }
 
-            Log.Information("Discarding full session after highlight generation completed: {FilePath}", filePath);
-            await ContentService.DeleteContent(filePath, Content.ContentType.Session, contentId);
+        // Everything the always-on buffer is built from; any change restarts it
+        private static string GetAlwaysOnBufferKey()
+        {
+            var s = Settings.Instance;
+            return System.Text.Json.JsonSerializer.Serialize(new object?[]
+            {
+                s.Resolution, s.FrameRate, s.RateControl, s.Bitrate, s.MinBitrate, s.MaxBitrate, s.CrfValue, s.CqLevel,
+                s.Codec?.InternalEncoderId, s.EnableHdr, s.Stretch4By3, s.ReplayBufferDuration, s.ReplayBufferMaxSize,
+                s.InputDevices, s.OutputDevices, s.EnableSeparateAudioTracks,
+                s.SelectedDisplay?.DeviceId, s.ContentFolder, AppState.Instance.Displays,
+                s.WebcamEnabled, s.WebcamDeviceId
+            });
+        }
+
+        // Recording is held around a system sleep: on wake libobs would encode every frame interval it slept through.
+        // An Environment.TickCount64 deadline, which counts time asleep, so a lost wake notice can't hold it for long.
+        private static long _sleepHoldUntil;
+        private const int SleepHoldMs = 60000;
+        // Windows waits about two seconds for a suspend notification
+        private const int SuspendStopTimeoutMs = 1500;
+        // Lets audio devices and the graphics driver come back before the always-on buffer restarts
+        private const int ResumeSettleMs = 10000;
+
+        private static bool IsHeldForSleep => Environment.TickCount64 < Volatile.Read(ref _sleepHoldUntil);
+
+        public static void OnSystemSuspend()
+        {
+            Volatile.Write(ref _sleepHoldUntil, Environment.TickCount64 + SleepHoldMs);
+            CancelPendingStart();
+            Task.Run(() => StopForSleepAsync(resumed: false)).Wait(SuspendStopTimeoutMs);
+        }
+
+        public static void OnSystemResume()
+        {
+            long hold = Environment.TickCount64 + SleepHoldMs;
+            Volatile.Write(ref _sleepHoldUntil, hold);
+            _ = Task.Run(async () =>
+            {
+                await StopForSleepAsync(resumed: true);
+                await Task.Delay(ResumeSettleMs);
+
+                // Unless the system went to sleep again meanwhile
+                if (Interlocked.CompareExchange(ref _sleepHoldUntil, 0, hold) == hold)
+                    SyncAlwaysOnBuffer();
+            });
+        }
+
+        // Force-stopped: after a sleep a normal stop first encodes every frame it skipped
+        private static async Task StopForSleepAsync(bool resumed)
+        {
+            try
+            {
+                bool recording;
+                await _recorderLock.WaitAsync();
+                try
+                {
+                    bool bufferActive = _bufferOutput?.IsActive == true;
+                    bool outputActive = _output?.IsActive == true;
+                    if (resumed && (bufferActive || outputActive))
+                        Log.Warning("The recorder ran through the sleep; force-stopping it");
+
+                    if (bufferActive)
+                        _bufferOutput!.ForceStop();
+                    if (outputActive)
+                        _output!.ForceStop();
+                    ForceStopWebcamOutputs();
+
+                    StopAlwaysOnBufferCore();
+                    recording = AppState.Instance.Recording != null;
+                }
+                finally
+                {
+                    _recorderLock.Release();
+                }
+
+                if (recording)
+                    await StopRecording();
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to stop recording for the system sleep");
+            }
         }
 
         /// <summary>
@@ -2069,31 +2889,31 @@ namespace Segra.Backend.Recorder
 
                 Log.Information($"Game hooked: Title='{title}', Class='{windowClass}', Executable='{executable}'");
 
-                // Remove display capture to save resources while game is hooked
+                // Remove both fallbacks to save resources while game is hooked
                 DisposeDisplaySource();
-
-                // Switch output audio: mute desktop sources and unmute game/voice chat sources
-                var audioOutputMode = Settings.Instance.AudioOutputMode;
-                if (audioOutputMode != AudioOutputMode.All)
+#if WINDOWS
+                // Kept as the reference for the color space check
+                if (!_colorSpaceChecked.IsSet && _windowCaptureSource != null && _isWindowCaptureHooked && !_isWindowCaptureBlocked)
                 {
-                    foreach (var desktopSource in _desktopSources)
-                    {
-                        try { desktopSource.IsMuted = true; }
-                        catch (Exception ex) { Log.Warning($"Failed to mute desktop source: {ex.Message}"); }
-                    }
-                    Log.Information("Muted desktop audio sources (game hooked, using capture_audio)");
-
-                    foreach (var (voiceName, _, voiceSource) in _voiceChatSources)
-                    {
-                        try { voiceSource.IsMuted = false; Log.Information($"Unmuted {voiceName} audio source (game hooked)"); }
-                        catch (Exception ex) { Log.Warning($"Failed to unmute {voiceName} source: {ex.Message}"); }
-                    }
+                    _ = Task.Run(() => CheckGameColorSpace(capture));
                 }
+                else
+                {
+                    _colorSpaceChecked.Set();
+                    DisposeWindowCaptureSource();
+                }
+#else
+                DisposeWindowCaptureSource();
+#endif
 
                 if (AppState.Instance.Recording != null)
                 {
                     AppState.Instance.Recording.IsUsingGameHook = true;
+                    AppState.Instance.Recording.IsUsingWindowCapture = false;
                     _ = MessageService.SendStateToFrontend("Updated game hook");
+#if WINDOWS
+                    UpdateBoundsForLateHook();
+#endif
                 }
             }
             catch (Exception ex)
@@ -2110,24 +2930,6 @@ namespace Segra.Backend.Recorder
         {
             // IsHooked is now managed by GameCapture automatically
             Log.Information("Game unhooked.");
-
-            // Switch output audio back: unmute desktop sources and mute voice chat sources
-            var audioOutputMode = Settings.Instance.AudioOutputMode;
-            if (audioOutputMode != AudioOutputMode.All)
-            {
-                foreach (var desktopSource in _desktopSources)
-                {
-                    try { desktopSource.IsMuted = false; }
-                    catch (Exception ex) { Log.Warning($"Failed to unmute desktop source: {ex.Message}"); }
-                }
-                Log.Information("Unmuted desktop audio sources (game unhooked, falling back to desktop audio)");
-
-                foreach (var (voiceName, _, voiceSource) in _voiceChatSources)
-                {
-                    try { voiceSource.IsMuted = true; Log.Information($"Muted {voiceName} audio source (game unhooked)"); }
-                    catch (Exception ex) { Log.Warning($"Failed to mute {voiceName} source: {ex.Message}"); }
-                }
-            }
         }
 
         private static void OnReplaySaved(object? sender, ReplaySavedEventArgs e)
@@ -2195,6 +2997,14 @@ namespace Segra.Backend.Recorder
             // rather than guessing from the code. e.LastError comes from the output that actually
             // fired this signal, straight from obs_output_get_last_error at the moment it stopped.
             string? lastError = e.LastError;
+
+            // The always-on buffer is a background convenience: no modal, it just stays off until something changes
+            if (_alwaysOnBuffer is { } alwaysOn)
+            {
+                Log.Error($"OBS stopped the always-on replay buffer unexpectedly (code {code}); last error: {lastError ?? "(none)"}");
+                _ = Task.Run(() => StopFailedAlwaysOnBuffer(alwaysOn));
+                return;
+            }
 
             Log.Error($"OBS stopped the recording output unexpectedly (code {code}); last error: {lastError ?? "(none)"}");
             _ = Task.Run(() => HandleUnexpectedOutputStop(code, lastError));
@@ -2323,79 +3133,55 @@ namespace Segra.Backend.Recorder
             }
         }
 
-        private static Source? TryAddProcessAudioSource(DeviceSetting processSetting, bool muted)
-        {
-            try
-            {
-                string exeName = NormalizeProcessExeName(processSetting.Id);
-                string displayName = string.IsNullOrWhiteSpace(processSetting.Name)
-                    ? Path.GetFileNameWithoutExtension(exeName)
-                    : processSetting.Name;
-                string sourceName = $"ProcessAudio_{SanitizeObsSourceName(displayName)}_{_processAudioSources.Count + 1}";
-                string window = BuildProcessAudioWindow(displayName, exeName);
-
-                var processSource = new Source("wasapi_process_output_capture", sourceName);
-                processSource.Update(s =>
-                {
-                    s.Set("window", window);
-                    s.Set("priority", 2); // WINDOW_PRIORITY_EXE
-                });
-                processSource.IsMuted = muted;
-                processSource.Volume = processSetting.Volume;
-                _mainScene!.AddSource(processSource);
-                _processAudioSources.Add((processSetting, processSource));
-                Log.Information($"Added process audio capture source: {displayName} ({exeName})");
-                return processSource;
-            }
-            catch (Exception ex)
-            {
-                Log.Warning($"Failed to create process audio capture source for {processSetting.Name} ({processSetting.Id}): {ex.Message}");
-                return null;
-            }
-        }
-
-        private static string NormalizeProcessExeName(string processId)
-        {
-            string exeName = Path.GetFileName(processId ?? string.Empty);
-            if (string.IsNullOrWhiteSpace(exeName))
-                exeName = processId ?? string.Empty;
-            return exeName.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
-                ? exeName
-                : $"{exeName}.exe";
-        }
-
-        private static string BuildProcessAudioWindow(string displayName, string exeName)
-        {
-            string title = string.IsNullOrWhiteSpace(displayName)
-                ? Path.GetFileNameWithoutExtension(exeName)
-                : displayName.Replace(":", "");
-            return $"{title}:SegraProcessAudio:{exeName}";
-        }
-
-        private static string SanitizeObsSourceName(string name)
-        {
-            string sanitized = Regex.Replace(name, @"[^A-Za-z0-9_]+", "_").Trim('_');
-            return string.IsNullOrWhiteSpace(sanitized) ? "Process" : sanitized;
-        }
-
         private static Source? TryAddVoiceChatSource((string Name, string Window) app)
         {
             try
             {
                 var voiceSource = new ApplicationAudioCapture($"{app.Name} Audio")
                     .SetWindow(app.Window, ApplicationAudioCapture.WindowPriority.Executable);
-                voiceSource.IsMuted = true;
                 _mainScene!.AddSource(voiceSource);
                 _voiceChatSources.Add((app.Name, app.Window, voiceSource));
-
-                bool muted = GameCaptureSource?.IsHooked != true;
-                voiceSource.IsMuted = muted;
-                Log.Information($"Added {app.Name} application audio capture source{(muted ? " (muted until game hooks)" : "")}");
+                Log.Information($"Added {app.Name} application audio capture source");
                 return voiceSource;
             }
             catch (Exception ex)
             {
                 Log.Warning($"Failed to create {app.Name} audio capture source: {ex.Message}");
+                return null;
+            }
+        }
+
+        private static void TryAddApplicationAudioSource(string exe, string? displayName, float volume)
+        {
+            string exeName = Path.GetFileNameWithoutExtension(exe);
+            string name = string.IsNullOrWhiteSpace(displayName) ? exeName : displayName;
+            try
+            {
+                var source = new ApplicationAudioCapture($"{exeName} Audio")
+                    .SetWindow($"*:*:{exe}", ApplicationAudioCapture.WindowPriority.Executable);
+                _mainScene!.AddSource(source);
+                source.Volume = volume;
+                _appAudioSources.Add((name, source));
+                Log.Information($"Added application audio capture source for {exe}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to create application audio capture source for {exe}: {ex.Message}");
+            }
+        }
+
+        // The recording canvas as BGRA, or null when no recording scene is up
+        public static ScreenshotData? TakeCanvasScreenshot()
+        {
+            var scene = _mainScene;
+            if (scene == null || _isStoppingOrStopped) return null;
+            try
+            {
+                using var source = scene.AsSource;
+                return source.TakeScreenshot();
+            }
+            catch
+            {
                 return null;
             }
         }
@@ -2408,8 +3194,8 @@ namespace Segra.Backend.Recorder
         {
             try
             {
-                if (Settings.Instance.AudioOutputMode != AudioOutputMode.GameAndDiscord) return;
-                if (_mainScene == null || GameCaptureSource == null || _isStoppingOrStopped) return;
+                if (_recordingAudioOutputMode != AudioOutputMode.GameAndDiscord) return;
+                if (_mainScene == null || _gameAudioSource == null || _isStoppingOrStopped) return;
 
                 string fileName = Path.GetFileName(exePath);
                 foreach (var app in VoiceChatApps)
@@ -2434,21 +3220,23 @@ namespace Segra.Backend.Recorder
         }
 
         /// <summary>
-        /// Repoints the game capture source at a newly launched game executable. Safe to call during
-        /// teardown: the source may be disposed/nulled on another thread, so it is guarded and captured once.
+        /// Repoints the game, window and game audio sources at a newly launched game executable.
+        /// Safe during teardown: each source is captured once and null-guarded.
         /// </summary>
         public static void UpdateGameCaptureWindow(string exePath)
         {
             try
             {
                 if (_isStoppingOrStopped) return;
-
-                var source = GameCaptureSource;
-                if (source == null) return;
+                if (GameCaptureSource == null && _windowCaptureSource == null && _gameAudioSource == null) return;
 
                 string fileName = Path.GetFileName(exePath);
-                source.SetWindow($"*:*:{fileName}");
-                Log.Information($"Updated game capture source to: {fileName}");
+                string spec = $"*:*:{fileName}";
+                _captureWindowSpec = spec;
+                GameCaptureSource?.SetWindow(spec);
+                _windowCaptureSource?.SetWindow(spec);
+                _gameAudioSource?.SetWindow(spec, ApplicationAudioCapture.WindowPriority.Executable);
+                Log.Information($"Updated capture sources to: {fileName}");
             }
             catch (Exception ex)
             {
@@ -2458,10 +3246,17 @@ namespace Segra.Backend.Recorder
 
         public static void DisposeSources()
         {
+            // Destroyed sources queue graphics tasks that the next video reset must flush
+            if (_mainScene != null)
+                _videoIdle = false;
+
             // Dispose these first, while the scene is still alive, so SceneItem.Remove() can run
-            // (the helpers no-op once _displayItem/_gameCaptureItem are null).
+            // (the helpers no-op once the item fields are null).
             DisposeDisplaySource();
+            DisposeWindowCaptureSource();
             DisposeGameCaptureSource();
+            DisposeWebcamSource();
+            _captureWindowSpec = null;
 
             if (_mainScene != null)
             {
@@ -2519,18 +3314,20 @@ namespace Segra.Backend.Recorder
             }
             _desktopSources.Clear();
 
-            foreach (var (processSetting, processSource) in _processAudioSources)
+            if (_gameAudioSource != null)
             {
                 try
                 {
-                    processSource.Dispose();
+                    _gameAudioSource.Hooked -= OnGameAudioHooked;
+                    _gameAudioSource.Unhooked -= OnGameAudioUnhooked;
+                    _gameAudioSource.Dispose();
                 }
                 catch (Exception ex)
                 {
-                    Log.Warning($"Failed to dispose {processSetting.Name} process audio source: {ex.Message}");
+                    Log.Warning($"Failed to dispose game audio source: {ex.Message}");
                 }
+                _gameAudioSource = null;
             }
-            _processAudioSources.Clear();
 
             // Dispose voice chat audio sources
             foreach (var (voiceName, _, voiceSource) in _voiceChatSources)
@@ -2545,6 +3342,19 @@ namespace Segra.Backend.Recorder
                 }
             }
             _voiceChatSources.Clear();
+
+            foreach (var (appName, appSource) in _appAudioSources)
+            {
+                try
+                {
+                    appSource.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Failed to dispose {appName} audio source: {ex.Message}");
+                }
+            }
+            _appAudioSources.Clear();
         }
 
         public static void DisposeGameCaptureSource()
@@ -2554,6 +3364,7 @@ namespace Segra.Backend.Recorder
                 try
                 {
                     _gameCaptureItem.Remove();
+                    _gameCaptureItem.Dispose();
                 }
                 catch (Exception ex)
                 {
@@ -2575,18 +3386,595 @@ namespace Segra.Backend.Recorder
                     Log.Warning($"Failed to unsubscribe from game capture events: {ex.Message}");
                 }
 
-                try
+                lock (_colorSpaceCheckLock)
                 {
-                    GameCaptureSource.Dispose();
+                    try
+                    {
+                        GameCaptureSource.Dispose();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"Failed to dispose game capture source: {ex.Message}");
+                    }
+                    GameCaptureSource = null;
                 }
-                catch (Exception ex)
-                {
-                    Log.Warning($"Failed to dispose game capture source: {ex.Message}");
-                }
-                GameCaptureSource = null;
             }
             // Dispose the timer if it exists
             StopGameCaptureHookTimeoutTimer();
+        }
+
+        private static void ApplyCaptureBounds(SceneItem? item) =>
+            item?.SetBounds(_captureBoundsType, _currentBaseWidth, _currentBaseHeight).SetPosition(0, 0);
+
+#if WINDOWS
+        // The canvas can't be resized while recording, so a 4:3 hook on a 16:9 canvas is stretched by its bounds instead
+        private static void UpdateBoundsForLateHook()
+        {
+            if (!Settings.Instance.Stretch4By3 || _currentBaseHeight == 0
+                || Math.Abs((double)_currentBaseWidth / _currentBaseHeight - 16.0 / 9.0) > 0.1
+                || CapturedWindowWidth is not uint width || CapturedWindowHeight is not uint height || height == 0)
+                return;
+
+            var boundsType = Math.Abs((double)width / height - 4.0 / 3.0) < 0.1 ? ObsBoundsType.Stretch : ObsBoundsType.ScaleInner;
+            if (boundsType == _captureBoundsType)
+                return;
+
+            _captureBoundsType = boundsType;
+            ApplyCaptureBounds(_gameCaptureItem);
+            Log.Information($"Game hooked at {width}x{height} while recording, capture bounds set to {boundsType}");
+        }
+#endif
+
+#if WINDOWS
+        private static void AddGameCapture(string windowSpec, bool withHookTimeout)
+        {
+            try
+            {
+                GameCaptureSource = new GameCapture("gameplay", GameCapture.CaptureMode.SpecificWindow);
+                GameCaptureSource.SetWindow(windowSpec);
+                _gameCaptureAddedAt = DateTime.Now;
+
+                // OBS can't auto-detect HDR game capture and defaults a 10-bit (R10G10B10A2)
+                // swapchain to sRGB, which looks washed out. Force Rec.2100 PQ.
+                if (_isHdrDisplay)
+                {
+                    GameCaptureSource.SetRgb10A2ColorSpace(GameCapture.Rgb10A2ColorSpace.Pq2100);
+                    _colorSpaceChecked.Reset();
+                    Log.Information("Game capture color space set to Rec.2100 PQ");
+                }
+                else
+                {
+                    _colorSpaceChecked.Set();
+                }
+
+                Log.Information($"Game capture configured for: {windowSpec.Split(':')[^1]}");
+
+                // Add game capture to scene (top layer - visible when hooked)
+                _gameCaptureItem = _mainScene!.AddSource(GameCaptureSource);
+
+                // Start a timer to check if game capture hooks within 90 seconds
+                if (withHookTimeout)
+                    StartGameCaptureHookTimeoutTimer();
+
+                // Subscribe to GameCapture's hooked/unhooked events (IsHooked is tracked automatically)
+                GameCaptureSource.Hooked += OnGameCaptureHookedEvent;
+                GameCaptureSource.Unhooked += OnGameCaptureUnhookedEvent;
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Game Capture source not available: {ex.Message}. Using Display Capture only.");
+                GameCaptureSource = null;
+            }
+        }
+
+        // Whoever holds a game's hook (OBS Studio's preview, Streamlabs, ...) owns its log pipe
+        private static bool IsGameHookTaken(string exeFileName)
+        {
+            var processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(exeFileName));
+            try
+            {
+                return processes.Any(p => Directory.GetFiles(@"\\.\pipe\", $"CaptureHook_Pipe{p.Id}").Length > 0);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to check the game hook pipe: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                foreach (var process in processes) process.Dispose();
+            }
+        }
+
+        /// <summary>
+        /// Called when the recorded game regains focus: hands the game hook to OBS Studio while it streams or
+        /// records, and retries game capture once the hook is free.
+        /// </summary>
+        public static void OnGameFocused(IntPtr gameWindow)
+        {
+            if (Interlocked.Exchange(ref _obsCheckPending, 1) == 1) return;
+
+            _ = Task.Run(async () =>
+            {
+                // OBS only logs a stream start once connected, which can land after a quick tab back
+                await Task.Delay(ObsCheckDelayMs);
+                Interlocked.Exchange(ref _obsCheckPending, 0);
+                SyncGameCaptureWithObs(gameWindow);
+            });
+        }
+
+        private static void SyncGameCaptureWithObs(IntPtr gameWindow)
+        {
+            // Start and stop hold this for their whole run; skip rather than race them
+            if (!_recorderLock.Wait(0)) return;
+            try
+            {
+                if (_isStoppingOrStopped || _mainScene == null || _captureWindowSpec == null || AppState.Instance.Recording == null) return;
+
+                bool obsActive = ObsStudioOutput.IsStreamingOrRecording();
+                if (GameCaptureSource != null && (obsActive || ObsStudioOutput.IsHookingGame(_captureWindowSpec.Split(':')[^1], _gameCaptureAddedAt)))
+                    ReleaseGameCaptureToObs(gameWindow);
+                else if (!obsActive && GameCaptureSource == null && !IsGameHookTaken(_captureWindowSpec.Split(':')[^1]))
+                    RetryGameCapture();
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Failed to update game capture on focus: {ex.Message}");
+            }
+            finally
+            {
+                _recorderLock.Release();
+            }
+        }
+
+        private static void ReleaseGameCaptureToObs(IntPtr gameWindow)
+        {
+            Log.Information("OBS Studio wants the game hook, releasing game capture");
+
+            // A late hook would remove the fallbacks added below
+            GameCaptureSource!.Hooked -= OnGameCaptureHookedEvent;
+
+            // The hooked handler removed the fallbacks; bring them back before the game capture goes
+            if (_displayItem == null)
+            {
+                AddMonitorCapture(warnIfNotFound: false);
+                ApplyCaptureBounds(_displayItem);
+                FollowGameMonitor(gameWindow);
+            }
+            if (_windowCaptureItem == null)
+            {
+                AddWindowCapture(_captureWindowSpec!);
+                ApplyCaptureBounds(_windowCaptureItem);
+                for (int i = 0; i < HookWaitMs / 50 && !_isWindowCaptureHooked && !_isWindowCaptureBlocked; i++)
+                    Thread.Sleep(50);
+            }
+
+            DisposeGameCaptureSource();
+
+            if (AppState.Instance.Recording is { } recording)
+                recording.IsUsingGameHook = false;
+            UpdateFallbackCapture();
+            _ = MessageService.SendStateToFrontend("Released game capture");
+        }
+
+        private static void RetryGameCapture()
+        {
+            Log.Information("Game hook is free, retrying game capture");
+
+            // If the hook times out again, the next tab-in tries again
+            AddGameCapture(_captureWindowSpec!, withHookTimeout: true);
+            ApplyCaptureBounds(_gameCaptureItem);
+        }
+#endif
+
+#if WINDOWS
+        /// <summary>
+        /// Game capture can't tell 10-bit HDR from 10-bit SDR, but window capture gets the frame from DWM
+        /// with the real color space applied, so keep whichever interpretation matches it.
+        /// </summary>
+        private static void CheckGameColorSpace(GameCapture capture)
+        {
+            const int delayMs = 250;
+            const double minContrast = 6;
+            const double matchDiff = 5;
+            string? lastDiffs = null;
+
+            try
+            {
+                for (var deadline = DateTime.UtcNow.AddSeconds(60); DateTime.UtcNow < deadline;)
+                {
+                    Thread.Sleep(delayMs);
+                    var pq = SampleCaptures(capture);
+                    if (pq == null) return;
+                    if (pq.Value.Contrast < minContrast) continue;
+
+                    double hdrDiff = GridDiff(LumaGrid(pq.Value.Game, 1, null), pq.Value.Window);
+                    if (hdrDiff <= matchDiff)
+                    {
+                        Log.Information($"Game capture color space matches window capture (difference {hdrDiff:F1})");
+                        return;
+                    }
+
+                    // Motion can offset the captures by a frame, so only test sRGB when the image looks SDR
+                    double sdrDiff = SdrDiff(pq.Value.Game, pq.Value.Window);
+                    lastDiffs = $" (difference {hdrDiff:F1} as HDR, {sdrDiff:F1} as SDR)";
+                    if (sdrDiff >= hdrDiff) continue;
+
+                    if (!SetCheckedColorSpace(capture, GameCapture.Rgb10A2ColorSpace.Srgb)) return;
+                    Thread.Sleep(delayMs);
+                    var srgb = SampleCaptures(capture);
+                    if (srgb == null) return;
+                    double srgbDiff = SdrDiff(srgb.Value.Game, srgb.Value.Window);
+                    if (srgbDiff <= matchDiff && srgbDiff < sdrDiff / 2)
+                    {
+                        Log.Information($"Game output is 10-bit SDR; game capture color space set to sRGB (difference {srgbDiff:F1}, {sdrDiff:F1} as PQ)");
+                        return;
+                    }
+                    if (!SetCheckedColorSpace(capture, GameCapture.Rgb10A2ColorSpace.Pq2100)) return;
+
+                    if (sdrDiff <= matchDiff)
+                    {
+                        Log.Information($"Game output is SDR; game capture color space matches window capture (difference {sdrDiff:F1})");
+                        return;
+                    }
+                }
+                Log.Information($"Game capture color space could not be checked against window capture{lastDiffs}; keeping Rec.2100 PQ");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Game capture color space check failed: {ex.Message}");
+            }
+            finally
+            {
+                _colorSpaceChecked.Set();
+                if (GameCaptureSource == capture && capture.IsHooked)
+                    DisposeWindowCaptureSource();
+            }
+        }
+
+        private static bool SetCheckedColorSpace(GameCapture capture, GameCapture.Rgb10A2ColorSpace colorSpace)
+        {
+            lock (_colorSpaceCheckLock)
+            {
+                if (GameCaptureSource != capture)
+                    return false;
+                capture.SetRgb10A2ColorSpace(colorSpace);
+                return true;
+            }
+        }
+
+        // Frames are downsampled to 128x72 pixels and compared as 32x18 cell averages, so the cursor and small motion don't count
+        private const int SampleW = 128, SampleH = 72, GridW = 32, GridH = 18;
+
+        private static (byte[] Game, double[] Window, double Contrast)? SampleCaptures(GameCapture capture)
+        {
+            ScreenshotData? game, window;
+            lock (_colorSpaceCheckLock)
+            {
+                if (GameCaptureSource != capture || !capture.IsHooked || _windowCaptureSource is not { } windowSource)
+                    return null;
+                game = capture.TakeScreenshot();
+                window = windowSource.TakeScreenshot();
+            }
+
+            var gameSamples = SamplePixels(game);
+            var windowSamples = SamplePixels(window);
+            if (gameSamples == null || windowSamples == null)
+                return (Array.Empty<byte>(), Array.Empty<double>(), 0);
+
+            var windowGrid = LumaGrid(windowSamples, 1, null);
+            double mean = windowGrid.Average();
+            double contrast = Math.Sqrt(windowGrid.Average(v => (v - mean) * (v - mean)));
+            return (gameSamples, windowGrid, contrast);
+        }
+
+        // DWM puts SDR white at the Windows SDR brightness, so fit that ratio
+        private static double SdrDiff(byte[] game, double[] window)
+        {
+            double best = double.MaxValue;
+            for (double k = 0.2; k <= 4; k *= 1.05)
+                best = Math.Min(best, GridDiff(LumaGrid(game, k, SdrThroughWindowCapture), window));
+            return best;
+        }
+
+        // OBS's Reinhard tone map, applied in Rec.2020
+        private static void SdrThroughWindowCapture(ref double r, ref double g, ref double b, double k)
+        {
+            r = SrgbToLinear(r) * k;
+            g = SrgbToLinear(g) * k;
+            b = SrgbToLinear(b) * k;
+            double r2 = Tonemap(0.627403895934699 * r + 0.329283038377884 * g + 0.0433130656874172 * b);
+            double g2 = Tonemap(0.0690972893582321 * r + 0.919540395075459 * g + 0.0113623155663092 * b);
+            double b2 = Tonemap(0.0163914388751503 * r + 0.0880133078772257 * g + 0.895595253247624 * b);
+            r = LinearToSrgb(1.66049100210843 * r2 - 0.58764113878855 * g2 - 0.0728498633198849 * b2);
+            g = LinearToSrgb(-0.124550474521591 * r2 + 1.13289989712596 * g2 - 0.00834942260436948 * b2);
+            b = LinearToSrgb(-0.0181507633549053 * r2 - 0.100578898008007 * g2 + 1.11872966136291 * b2);
+
+            static double Tonemap(double x)
+            {
+                x = Math.Clamp(x / (x + 1), 0, 1);
+                return SrgbToLinear(Math.Pow(x, 1 / 2.4));
+            }
+        }
+
+        private static double SrgbToLinear(double c) => c <= 0.04045 ? c / 12.92 : Math.Pow((c + 0.055) / 1.055, 2.4);
+
+        private static double LinearToSrgb(double c)
+        {
+            c = Math.Clamp(c, 0, 1);
+            return c <= 0.0031308 ? c * 12.92 : 1.055 * Math.Pow(c, 1 / 2.4) - 0.055;
+        }
+
+        private delegate void PixelTransform(ref double r, ref double g, ref double b, double k);
+
+        private static double GridDiff(double[] a, double[] b)
+        {
+            double sum = 0;
+            for (int i = 0; i < a.Length; i++)
+                sum += Math.Abs(a[i] - b[i]);
+            return sum / a.Length;
+        }
+
+        private static byte[]? SamplePixels(ScreenshotData? shot)
+        {
+            if (shot == null || shot.Width == 0 || shot.Height == 0)
+                return null;
+
+            var samples = new byte[SampleW * SampleH * 3];
+            for (int sy = 0; sy < SampleH; sy++)
+            {
+                int y = (int)((sy + 0.5) * shot.Height / SampleH);
+                for (int sx = 0; sx < SampleW; sx++)
+                {
+                    int x = (int)((sx + 0.5) * shot.Width / SampleW);
+                    int i = (y * (int)shot.Width + x) * 4;
+                    int o = (sy * SampleW + sx) * 3;
+                    samples[o] = shot.Pixels[i + 2];
+                    samples[o + 1] = shot.Pixels[i + 1];
+                    samples[o + 2] = shot.Pixels[i];
+                }
+            }
+            return samples;
+        }
+
+        private static double[] LumaGrid(byte[] samples, double k, PixelTransform? transform)
+        {
+            var grid = new double[GridW * GridH];
+            for (int sy = 0; sy < SampleH; sy++)
+            {
+                int row = sy * GridH / SampleH * GridW;
+                for (int sx = 0; sx < SampleW; sx++)
+                {
+                    int o = (sy * SampleW + sx) * 3;
+                    double r = samples[o] / 255.0, g = samples[o + 1] / 255.0, b = samples[o + 2] / 255.0;
+                    transform?.Invoke(ref r, ref g, ref b, k);
+                    grid[row + sx * GridW / SampleW] += (r * 0.2126 + g * 0.7152 + b * 0.0722) * 255;
+                }
+            }
+            double perCell = SampleW / GridW * (SampleH / GridH);
+            for (int i = 0; i < grid.Length; i++)
+                grid[i] /= perCell;
+            return grid;
+        }
+#endif
+
+        /// <summary>
+        /// WGC window capture of the game window, between display and game capture, for games the hook can't attach to.
+        /// </summary>
+        private static void AddWindowCapture(string windowSpec)
+        {
+            try
+            {
+                var source = new WindowCapture("window", windowSpec);
+                // Auto picks BitBlt for game window classes (black frames); force WGC and match by exe
+                source.Update(s => s.Set("method", 2).Set("priority", 2));
+                _windowHookedConnection = source.ConnectSignal(SourceSignal.Hooked, OnWindowCaptureHooked);
+                _windowUnhookedConnection = source.ConnectSignal(SourceSignal.Unhooked, OnWindowCaptureUnhooked);
+                _windowCaptureItem = _mainScene!.AddSource(source);
+                _windowCaptureSource = source;
+                _isWindowCaptureBlocked = false;
+                _windowCaptureBlockReason = null;
+                _windowCaptureClearChecks = 0;
+                StartCaptureFallbackMonitor();
+                Log.Information($"Window capture (WGC) added for: {windowSpec}");
+
+                // Check now so the recording doesn't start out reporting window capture for a blocked window
+                OnCaptureFallbackCheck(null);
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Window capture not available: {ex.Message}. Using display capture as fallback.");
+            }
+        }
+
+        private static void OnWindowCaptureHooked(nint calldata)
+        {
+            _isWindowCaptureHooked = true;
+            UpdateFallbackCapture();
+        }
+
+        private static void OnWindowCaptureUnhooked(nint calldata)
+        {
+            _isWindowCaptureHooked = false;
+            UpdateFallbackCapture();
+        }
+
+        /// <summary>
+        /// Window capture carries the video when it has the window and WGC can deliver frames for it
+        /// (not exclusive fullscreen, not minimized); display capture otherwise.
+        /// </summary>
+        private static void UpdateFallbackCapture()
+        {
+            // Hiding the window item fires "unhooked" synchronously and re-enters here
+            if (Monitor.IsEntered(_fallbackCaptureLock)) return;
+
+            lock (_fallbackCaptureLock)
+            {
+                var windowItem = _windowCaptureItem;
+                var displayItem = _displayItem;
+                if (windowItem == null || displayItem == null || IsGameCaptureHooked) return;
+
+                bool useWindow = _isWindowCaptureHooked && !_isWindowCaptureBlocked;
+                try
+                {
+                    windowItem.SetVisible(!_isWindowCaptureBlocked);
+                    displayItem.SetVisible(!useWindow);
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Failed to switch fallback capture: {ex.Message}");
+                }
+
+                var recording = AppState.Instance.Recording;
+                if (recording != null && recording.IsUsingWindowCapture != useWindow)
+                {
+                    recording.IsUsingWindowCapture = useWindow;
+                    Log.Information(useWindow
+                        ? "Using window capture"
+                        : $"Using display capture ({_windowCaptureBlockReason ?? "window not captured"})");
+                    _ = MessageService.SendStateToFrontend("Updated capture method");
+                }
+            }
+        }
+
+        private static void StartCaptureFallbackMonitor()
+        {
+            StopCaptureFallbackMonitor();
+            _captureFallbackTimer = new System.Threading.Timer(
+                OnCaptureFallbackCheck,
+                null,
+                CaptureFallbackCheckIntervalMs,
+                CaptureFallbackCheckIntervalMs
+            );
+        }
+
+        private static void StopCaptureFallbackMonitor()
+        {
+            _captureFallbackTimer?.Dispose();
+            _captureFallbackTimer = null;
+        }
+
+        private static void OnCaptureFallbackCheck(object? state)
+        {
+            try
+            {
+                var source = _windowCaptureSource;
+                var spec = _captureWindowSpec;
+                if (_isStoppingOrStopped || source == null || spec == null) return;
+
+                string? reason = GetWindowCaptureBlockReason(spec.Split(':')[^1]);
+                if (reason != null)
+                {
+                    _windowCaptureClearChecks = 0;
+                    if (_isWindowCaptureBlocked) return;
+                    _isWindowCaptureBlocked = true;
+                    _windowCaptureBlockReason = reason;
+                    UpdateFallbackCapture();
+                    return;
+                }
+
+                if (!_isWindowCaptureBlocked) return;
+                if (++_windowCaptureClearChecks < WindowCaptureUnblockChecks) return;
+
+                _isWindowCaptureBlocked = false;
+                _windowCaptureBlockReason = null;
+
+                // A failed WGC init is sticky per window; an update resets it so capture is retried
+                source.SetWindow(spec);
+                UpdateFallbackCapture();
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Capture fallback check failed: {ex.Message}");
+            }
+        }
+
+        private static string? GetWindowCaptureBlockReason(string exeFileName)
+        {
+#if WINDOWS
+            if (WindowUtils.IsExclusiveFullscreenActive())
+                return "exclusive fullscreen";
+            if (WindowUtils.IsExeWindowMinimized(exeFileName))
+                return "window minimized";
+#endif
+            return null;
+        }
+
+        private static void DisposeWindowCaptureSource()
+        {
+            StopCaptureFallbackMonitor();
+
+            // Disconnect first so the item removal below doesn't re-enter the handlers
+            _windowHookedConnection?.Dispose();
+            _windowHookedConnection = null;
+            _windowUnhookedConnection?.Dispose();
+            _windowUnhookedConnection = null;
+
+            var item = _windowCaptureItem;
+            _windowCaptureItem = null;
+            if (item != null)
+            {
+                try
+                {
+                    item.Remove();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Failed to remove window capture scene item: {ex.Message}");
+                }
+            }
+
+            WindowCapture? source;
+            lock (_colorSpaceCheckLock)
+            {
+                source = _windowCaptureSource;
+                _windowCaptureSource = null;
+            }
+            if (source != null)
+            {
+                try
+                {
+                    source.Dispose();
+                }
+                catch (Exception ex)
+                {
+                    Log.Warning($"Failed to dispose window capture source: {ex.Message}");
+                }
+            }
+
+            _isWindowCaptureHooked = false;
+            _isWindowCaptureBlocked = false;
+            _windowCaptureBlockReason = null;
+            _windowCaptureClearChecks = 0;
+        }
+
+        private static void TryAddGameAudioSource(string windowSpec, float volume)
+        {
+            try
+            {
+                var source = new ApplicationAudioCapture("Game Audio")
+                    .SetWindow(windowSpec, ApplicationAudioCapture.WindowPriority.Executable);
+                source.Volume = volume;
+                source.Hooked += OnGameAudioHooked;
+                source.Unhooked += OnGameAudioUnhooked;
+                _mainScene!.AddSource(source);
+                _gameAudioSource = source;
+                Log.Information($"Game audio capture added for: {windowSpec}");
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Game audio capture not available: {ex.Message}. Recording the selected output devices instead.");
+            }
+        }
+
+        private static void OnGameAudioHooked(ApplicationAudioCapture capture)
+        {
+            Log.Information($"Game audio captured from {capture.HookedExecutable}");
+        }
+
+        private static void OnGameAudioUnhooked(ApplicationAudioCapture capture)
+        {
+            Log.Information("Game audio capture lost its process");
         }
 
         private static void StartGameCaptureHookTimeoutTimer()
@@ -2684,13 +4072,62 @@ namespace Segra.Backend.Recorder
                 AppState.Instance.SetRecordingDriveSpaceGb(
                     driveSpace?.UsedGb,
                     driveSpace?.FreeGb,
-                    sendToFrontend: true
+                    sendToFrontend: false
                 );
 
                 long? freeBytes = StorageService.GetContentDriveFreeBytes();
                 if (freeBytes == null || freeBytes.Value >= GetRecordingFreeSpaceThresholdBytes())
                     return;
 
+                if (Settings.Instance.UnlimitedStorage)
+                {
+                    StopForLowDiskSpace(freeBytes.Value);
+                    return;
+                }
+
+                // A cleanup can outlast the next tick
+                if (Interlocked.CompareExchange(ref _freeingDiskSpace, 1, 0) != 0)
+                    return;
+
+                string? recordingPath = AppState.Instance.Recording?.FilePath;
+                _ = Task.Run(async () =>
+                {
+                    try
+                    {
+                        long threshold = GetRecordingFreeSpaceThresholdBytes();
+                        // Enough headroom that the next checks don't delete one file at a time
+                        long target = threshold + EstimateRecordingBytesPerSecond() * 600;
+                        if (await StorageService.TryFreeSpaceForRecording(threshold, target, recordingPath))
+                            return;
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning($"Failed to free disk space during recording: {ex.Message}");
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref _freeingDiskSpace, 0);
+                    }
+
+                    // The cleanup can outlast the recording it was started for
+                    if (AppState.Instance.Recording?.FilePath != recordingPath)
+                        return;
+
+                    long? currentFree = StorageService.GetContentDriveFreeBytes();
+                    if (currentFree != null && currentFree.Value < GetRecordingFreeSpaceThresholdBytes())
+                        StopForLowDiskSpace(currentFree.Value);
+                });
+            }
+            catch (Exception ex)
+            {
+                Log.Warning($"Disk space monitor check failed: {ex.Message}");
+            }
+        }
+
+        private static void StopForLowDiskSpace(long freeBytes)
+        {
+            try
+            {
                 // Only act once, and not if a failure stop (e.g. OBS output stop) is already being handled.
                 if (Interlocked.CompareExchange(ref _unexpectedStopHandled, 1, 0) != 0)
                     return;
@@ -2702,7 +4139,7 @@ namespace Segra.Backend.Recorder
                 // loop from immediately retrying until the user switches foreground window.
                 GameDetectionService.PreventRetryRecording = true;
 
-                double freeMb = freeBytes.Value / (1024.0 * 1024.0);
+                double freeMb = freeBytes / (1024.0 * 1024.0);
                 long thresholdMb = GetRecordingFreeSpaceThresholdBytes() / (1024 * 1024);
                 Log.Warning($"Recording drive low on space ({freeMb:F0} MB free, threshold {thresholdMb} MB). Stopping recording to finalize the file safely.");
 
@@ -2767,9 +4204,13 @@ namespace Segra.Backend.Recorder
 
             if (_displaySource != null)
             {
+#if !WINDOWS
+                // Covers a screen picked after the start stopped waiting for it
+                SavePortalRestoreToken(_displaySource);
+#endif
                 try
                 {
-                    Log.Information("Disposing display source (expect OBS 'source destroyed' log to confirm WGC cleanup)");
+                    Log.Information("Disposing display source");
                     _displaySource.Dispose();
                 }
                 catch (Exception ex)
@@ -2778,6 +4219,9 @@ namespace Segra.Backend.Recorder
                 }
                 _displaySource = null;
             }
+
+            _displayFollowsGame = false;
+            _displayMonitorIndex = -1;
         }
 
         /// <summary>
@@ -2796,6 +4240,36 @@ namespace Segra.Backend.Recorder
         }
 
         /// <summary>
+        /// Continues the session recording in a new file from the next keyframe. Returns false when the
+        /// recording can't be split, e.g. while it is stopping.
+        /// </summary>
+        internal static bool SplitRecordingFile()
+        {
+            if (!_recorderLock.Wait(0))
+                return false;
+            try
+            {
+                return _canSplitRecording && _output != null && _output.SplitFile();
+            }
+            finally
+            {
+                _recorderLock.Release();
+            }
+        }
+
+        private static void OnRecordingFileChanged(nint calldata)
+        {
+            string? nextFile = Calldata.GetString(calldata, "next_file");
+            var recording = AppState.Instance.Recording;
+            if (string.IsNullOrEmpty(nextFile) || recording?.FilePath == null)
+                return;
+
+            recording.AddSplitFile(nextFile, DateTime.Now - recording.StartTime);
+            Log.Information($"Recording continues in {nextFile}");
+            MatchSplitService.SaveFinishedFile(recording, _activeEffectiveSettings?.DiscardSessionsWithoutBookmarks ?? Settings.Instance.DiscardSessionsWithoutBookmarks);
+        }
+
+        /// <summary>
         /// Clears output references. Outputs are manually disposed since AutoDispose is false;
         /// disposing an Output/ReplayBuffer also disconnects its Stopped/Saved subscriptions.
         /// </summary>
@@ -2809,19 +4283,20 @@ namespace Segra.Backend.Recorder
             lock (_replaySaveLock)
                 _previousSaveIndeterminate = false;
 
+            _canSplitRecording = false;
+            try { _fileChangedConnection?.Dispose(); } catch (Exception ex) { Log.Warning($"Error disconnecting file split signal: {ex.Message}"); }
+            _fileChangedConnection = null;
             try { _output?.Dispose(); } catch (Exception ex) { Log.Warning($"Error disposing output: {ex.Message}"); }
             _output = null;
 
             try { _bufferOutput?.Dispose(); } catch (Exception ex) { Log.Warning($"Error disposing buffer output: {ex.Message}"); }
             _bufferOutput = null;
+
+            DisposeWebcamOutputs();
         }
 
-        // ?isLinux=true selects the Linux recorder bundles; the default serves the Windows OBS zips.
 #if WINDOWS
         private const string ObsVersionsUrl = "https://segra.tv/api/obs/versions";
-#else
-        private const string ObsVersionsUrl = "https://segra.tv/api/obs/versions?isLinux=true";
-#endif
 
         public static async Task AvailableOBSVersionsAsync()
         {
@@ -2829,11 +4304,18 @@ namespace Segra.Backend.Recorder
             {
                 // SEGRA_OBS_VERSIONS_URL overrides the endpoint (useful for staging / local testing).
                 string url = Environment.GetEnvironmentVariable("SEGRA_OBS_VERSIONS_URL") ?? ObsVersionsUrl;
-                List<Core.Models.OBSVersion>? response = null;
+                List<OBSVersion>? response = null;
                 using (HttpClient client = new())
                 {
                     // Fail fast instead of the default 100s timeout when unreachable.
                     client.Timeout = TimeSpan.FromSeconds(15);
+                    if (!Settings.Instance.AirplaneMode)
+                    {
+                        client.DefaultRequestHeaders.UserAgent.TryParseAdd($"Segra/{UpdateService.GetCurrentVersion()}");
+                        client.DefaultRequestHeaders.UserAgent.TryParseAdd($"(Windows {Environment.OSVersion.Version.ToString(3)})");
+                        client.DefaultRequestHeaders.Add("X-Segra-First-Run", Program.IsFirstRun ? "1" : "0");
+                    }
+
                     try
                     {
                         response = await client.GetFromJsonAsync<List<Core.Models.OBSVersion>>(url);
@@ -2854,9 +4336,9 @@ namespace Segra.Backend.Recorder
                     }
                 }
 
-#if DEBUG
-                // Dev builds skip the compatibility filter so every version is selectable for testing.
-                Log.Information($"Debug build: showing all OBS versions: {string.Join(", ", (response ?? []).Select(v => v.Version))}");
+#if DEBUG || LOCAL_BUILD
+                // Dev and local builds skip the compatibility filter so every version is selectable for testing.
+                Log.Information($"Debug or local build: showing all OBS versions: {string.Join(", ", (response ?? []).Select(v => v.Version))}");
 #else
                 // Filter versions based on current Segra version compatibility
                 if (response != null && response.Count > 0)
@@ -2893,6 +4375,7 @@ namespace Segra.Backend.Recorder
                 Log.Error($"Failed to get available OBS versions: {ex.Message}");
             }
         }
+#endif
 
         public static bool IsOBSInstalled()
         {
@@ -2915,130 +4398,6 @@ namespace Segra.Backend.Recorder
         }
 
 #if !WINDOWS
-        // Downloads the Linux recorder bundle from the API, extracts it, and re-execs to apply it.
-        // Expects OBSVersion.Url to be a direct .tar.gz or .zip URL.
-        private static async Task DownloadLinuxObsRuntimeAsync()
-        {
-            if (AppState.Instance.AvailableOBSVersions == null || AppState.Instance.AvailableOBSVersions.Count == 0)
-                await AvailableOBSVersionsAsync();
-
-            var versions = AppState.Instance.AvailableOBSVersions;
-            if (versions == null || versions.Count == 0)
-            {
-                Log.Error("No Linux OBS runtime bundles available from the API.");
-                throw new Exception("linux-obs-unavailable");
-            }
-
-            string? selectedVersion = Settings.Instance.SelectedOBSVersion;
-            var versionToDownload = (!string.IsNullOrEmpty(selectedVersion)
-                    ? versions.FirstOrDefault(v => v.Version == selectedVersion) : null)
-                ?? versions.Where(v => !v.IsBeta).OrderByDescending(v => v.Version).FirstOrDefault()
-                ?? versions.First();
-
-            string url = versionToDownload.Url;
-
-            // The versions API serves a GitHub contents-API URL (JSON metadata, not the file); resolve the
-            // real download_url from it via the same helper the Windows flow uses. A direct .tar.gz/.zip URL
-            // (e.g. the mock/staging server) is used as-is.
-            if (url.Contains("api.github.com", StringComparison.OrdinalIgnoreCase)
-                && url.Contains("/contents/", StringComparison.OrdinalIgnoreCase))
-            {
-                using var metaClient = new HttpClient();
-                url = (await FetchGitHubFileMetadataAsync(metaClient, url, versionToDownload.Version)).DownloadUrl;
-            }
-
-            Log.Information($"Downloading Linux OBS runtime {versionToDownload.Version} from {url}");
-
-            string appDataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "Segra");
-            Directory.CreateDirectory(appDataDir);
-            bool isZip = url.EndsWith(".zip", StringComparison.OrdinalIgnoreCase);
-            string archivePath = Path.Combine(appDataDir, isZip ? "obs-linux-download.zip" : "obs-linux-download.tar.gz");
-
-            using (var httpClient = new HttpClient())
-            {
-                httpClient.Timeout = Timeout.InfiniteTimeSpan;
-                using var resp = await httpClient.GetAsync(url, HttpCompletionOption.ResponseHeadersRead);
-                resp.EnsureSuccessStatusCode();
-                long totalBytes = resp.Content.Headers.ContentLength ?? -1L;
-                using var contentStream = await resp.Content.ReadAsStreamAsync();
-                using var fileStream = new FileStream(archivePath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
-                var buffer = new byte[8192];
-                long totalRead = 0; int bytesRead, lastProgress = -1;
-                while ((bytesRead = await contentStream.ReadAsync(buffer)) > 0)
-                {
-                    await fileStream.WriteAsync(buffer.AsMemory(0, bytesRead));
-                    totalRead += bytesRead;
-                    if (totalBytes > 0)
-                    {
-                        int progress = (int)((totalRead * 100) / totalBytes);
-                        if (progress != lastProgress)
-                        {
-                            lastProgress = progress;
-                            await SendFrontendMessage("ObsDownloadProgress", new { progress, status = "downloading" });
-                        }
-                    }
-                }
-            }
-
-            Log.Information("Download complete; extracting Linux OBS runtime...");
-            string dest = Platform.Linux.LinuxObsRuntime.DownloadedBundleDir();
-            if (Directory.Exists(dest)) Directory.Delete(dest, true);
-            Directory.CreateDirectory(dest);
-
-            if (isZip)
-                ZipFile.ExtractToDirectory(archivePath, dest, overwriteFiles: true);
-            else
-            {
-                using var fs = File.OpenRead(archivePath);
-                using var gz = new System.IO.Compression.GZipStream(fs, System.IO.Compression.CompressionMode.Decompress);
-                System.Formats.Tar.TarFile.ExtractToDirectory(gz, dest, overwriteFiles: true);
-            }
-
-            FlattenSingleTopDir(dest);
-            EnsureExecutable(Path.Combine(dest, "bin", "ffmpeg"));
-            EnsureExecutable(Path.Combine(dest, "ffmpeg"));
-            try { File.Delete(archivePath); } catch { /* ignore */ }
-
-            if (!File.Exists(Path.Combine(dest, "lib", "libobs.so.0")))
-            {
-                Log.Error("Downloaded Linux OBS bundle has no lib/libobs.so.0 (unexpected layout).");
-                throw new Exception("linux-obs-bad-bundle");
-            }
-
-            Log.Information($"Linux OBS runtime ready at {dest}; restarting to apply.");
-            await ShowModal("Recorder ready", "The recorder finished downloading. Segra will restart to apply it.", "info");
-            await Task.Delay(500);
-
-            // Re-exec so LD_LIBRARY_PATH / PATH / GStreamer plugin path pick up the new runtime.
-            Platform.Linux.LinuxObsRuntime.ConfigureAndReexecIfNeeded();
-        }
-
-        private static void EnsureExecutable(string path)
-        {
-            try
-            {
-                if (File.Exists(path))
-                    File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                        | UnixFileMode.GroupRead | UnixFileMode.GroupExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
-            }
-            catch { /* best effort */ }
-        }
-
-        // If the archive extracted everything under a single top-level folder, move it up so lib/ is at root.
-        private static void FlattenSingleTopDir(string dest)
-        {
-            if (File.Exists(Path.Combine(dest, "lib", "libobs.so.0"))) return;
-            var subdirs = Directory.GetDirectories(dest);
-            var files = Directory.GetFiles(dest);
-            if (subdirs.Length == 1 && files.Length == 0)
-            {
-                string inner = subdirs[0];
-                foreach (var e in Directory.GetFileSystemEntries(inner))
-                    Directory.Move(e, Path.Combine(dest, Path.GetFileName(e)));
-                Directory.Delete(inner, true);
-            }
-        }
-
         // Locate a system-installed libobs (obs-studio package) across common library directories.
         private static string? LinuxSystemLibObsPath()
         {
@@ -3064,7 +4423,7 @@ namespace Segra.Backend.Recorder
             Log.Information("Checking if OBS is installed");
 
 #if !WINDOWS
-            // Linux: use an already-resolved runtime (downloaded/bundled/system), else download the bundle.
+            // Linux: use an already-resolved runtime (downloaded/bundled/system), the caller shows install steps otherwise
             if (IsOBSInstalled())
             {
                 Log.Information("OBS runtime found (downloaded, bundled, or system)");
@@ -3072,7 +4431,7 @@ namespace Segra.Backend.Recorder
                 return;
             }
 
-            await DownloadLinuxObsRuntimeAsync();
+            throw new Exception("No OBS runtime found");
 #else
             if (isUpdate)
             {
@@ -3125,7 +4484,7 @@ namespace Segra.Backend.Recorder
             {
                 versionToDownload = AppState.Instance.AvailableOBSVersions
                     .Where(v => !v.IsBeta)
-                    .OrderByDescending(v => v.Version)
+                    .OrderByDescending(v => System.Version.TryParse(v.Version, out var parsed) ? parsed : new System.Version(0, 0))
                     .FirstOrDefault();
 
                 Log.Information($"Using latest stable OBS version: {versionToDownload?.Version}");
@@ -3134,134 +4493,119 @@ namespace Segra.Backend.Recorder
             // Download the selected or latest version
             if (versionToDownload != null)
             {
-                try
+                Log.Information($"Using OBS version: {versionToDownload.Version}");
+                string metadataUrl = versionToDownload.Url; // This is the GitHub metadata URL
+
+                using (var httpClient = new HttpClient())
                 {
-                    Log.Information($"Using OBS version: {versionToDownload.Version}");
-                    string metadataUrl = versionToDownload.Url; // This is the GitHub metadata URL
+                    httpClient.Timeout = Timeout.InfiniteTimeSpan;
 
-                    using (var httpClient = new HttpClient())
+                    // Fetch the metadata from GitHub to resolve the real download URL + hash.
+                    var metadata = await FetchGitHubFileMetadataAsync(httpClient, metadataUrl, versionToDownload.Version);
+                    string remoteHash = metadata.Sha;
+                    string actualDownloadUrl = metadata.DownloadUrl;
+
+                    // Check if we already have the file with the correct hash
+                    if (!isUpdate && File.Exists(zipPath) && File.Exists(localHashPath))
                     {
-                        httpClient.Timeout = Timeout.InfiniteTimeSpan;
-
-                        // Fetch the metadata from GitHub to resolve the real download URL and hash.
-                        var metadata = await FetchGitHubFileMetadataAsync(httpClient, metadataUrl, versionToDownload.Version);
-                        string remoteHash = metadata.Sha;
-                        string actualDownloadUrl = metadata.DownloadUrl;
-
-                        // Check if we already have the file with the correct hash
-                        if (!isUpdate && File.Exists(zipPath) && File.Exists(localHashPath))
+                        string localHash = await File.ReadAllTextAsync(localHashPath);
+                        if (localHash == remoteHash)
                         {
-                            string localHash = await File.ReadAllTextAsync(localHashPath);
-                            if (localHash == remoteHash)
-                            {
-                                Log.Information("Found existing obs.zip with matching hash. Skipping download.");
-                                needsDownload = false;
-                            }
-                            else
-                            {
-                                Log.Information("Found existing obs.zip but hash doesn't match. Downloading new version.");
-                                needsDownload = true;
-                            }
+                            Log.Information("Found existing obs.zip with matching hash. Skipping download.");
+                            needsDownload = false;
                         }
-
-                        // If this is an update or we need to download, proceed with download
-                        if (needsDownload)
+                        else
                         {
-                            Log.Information($"Downloading OBS version {versionToDownload.Version}");
+                            Log.Information("Found existing obs.zip but hash doesn't match. Downloading new version.");
+                            needsDownload = true;
+                        }
+                    }
 
-                            httpClient.DefaultRequestHeaders.Clear();
+                    // If this is an update or we need to download, proceed with download
+                    if (needsDownload)
+                    {
+                        Log.Information($"Downloading OBS version {versionToDownload.Version}");
 
-                            // Download with progress reporting
-                            using var downloadResponse = await httpClient.GetAsync(actualDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
-                            downloadResponse.EnsureSuccessStatusCode();
+                        httpClient.DefaultRequestHeaders.Clear();
 
-                            var totalBytes = downloadResponse.Content.Headers.ContentLength ?? -1L;
-                            using var contentStream = await downloadResponse.Content.ReadAsStreamAsync();
-                            using var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
+                        // Download with progress reporting
+                        using var downloadResponse = await httpClient.GetAsync(actualDownloadUrl, HttpCompletionOption.ResponseHeadersRead);
+                        downloadResponse.EnsureSuccessStatusCode();
 
-                            var buffer = new byte[8192];
-                            long totalBytesRead = 0;
-                            int bytesRead;
-                            int lastReportedProgress = -1;
+                        var totalBytes = downloadResponse.Content.Headers.ContentLength ?? -1L;
+                        using var contentStream = await downloadResponse.Content.ReadAsStreamAsync();
+                        using var fileStream = new FileStream(zipPath, FileMode.Create, FileAccess.Write, FileShare.None, 8192, true);
 
-                            while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                        var buffer = new byte[8192];
+                        long totalBytesRead = 0;
+                        int bytesRead;
+                        int lastReportedProgress = -1;
+
+                        while ((bytesRead = await contentStream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                        {
+                            await fileStream.WriteAsync(buffer, 0, bytesRead);
+                            totalBytesRead += bytesRead;
+
+                            if (totalBytes > 0)
                             {
-                                await fileStream.WriteAsync(buffer, 0, bytesRead);
-                                totalBytesRead += bytesRead;
-
-                                if (totalBytes > 0)
+                                int progress = (int)((totalBytesRead * 100) / totalBytes);
+                                // Only send update if progress changed (avoid flooding)
+                                if (progress != lastReportedProgress)
                                 {
-                                    int progress = (int)((totalBytesRead * 100) / totalBytes);
-                                    // Only send update if progress changed (avoid flooding)
-                                    if (progress != lastReportedProgress)
-                                    {
-                                        lastReportedProgress = progress;
-                                        await SendFrontendMessage("ObsDownloadProgress", new { progress, status = "downloading" });
-                                    }
+                                    lastReportedProgress = progress;
+                                    await SendFrontendMessage("ObsDownloadProgress", new { progress, status = "downloading" });
                                 }
                             }
-
-                            // Save the hash for future reference
-                            await File.WriteAllTextAsync(localHashPath, remoteHash);
-
-                            Log.Information("Download complete");
                         }
+
+                        // Save the hash for future reference
+                        await File.WriteAllTextAsync(localHashPath, remoteHash);
+
+                        Log.Information("Download complete");
+                    }
+                }
+
+                // This should already be deleted on reinstall, but just in case
+                if (Settings.Instance.PendingOBSUpdate)
+                {
+                    string dataPath = Path.Combine(currentDirectory, "data");
+                    if (Directory.Exists(dataPath))
+                    {
+                        Directory.Delete(dataPath, true);
                     }
 
-                    // This should already be deleted on reinstall, but just in case
+                    string obsPluginsPath = Path.Combine(currentDirectory, "obs-plugins");
+                    if (Directory.Exists(obsPluginsPath))
+                    {
+                        Directory.Delete(obsPluginsPath, true);
+                    }
+
+                    string corePath = Path.Combine(currentDirectory, "core");
+                    if (Directory.Exists(corePath))
+                    {
+                        Directory.Delete(corePath, true);
+                    }
+                }
+
+                try
+                {
+                    ZipFile.ExtractToDirectory(zipPath, currentDirectory, true);
+
                     if (Settings.Instance.PendingOBSUpdate)
                     {
-                        string dataPath = Path.Combine(currentDirectory, "data");
-                        if (Directory.Exists(dataPath))
-                        {
-                            Directory.Delete(dataPath, true);
-                        }
-
-                        string obsPluginsPath = Path.Combine(currentDirectory, "obs-plugins");
-                        if (Directory.Exists(obsPluginsPath))
-                        {
-                            Directory.Delete(obsPluginsPath, true);
-                        }
+                        await ShowModal("OBS Update", $"OBS update to {versionToDownload.Version} applied successfully.");
+                        Settings.Instance.PendingOBSUpdate = false;
+                        SettingsService.SaveSettings();
                     }
-
-                    try
-                    {
-                        ZipFile.ExtractToDirectory(zipPath, currentDirectory, true);
-
-                        if (Settings.Instance.PendingOBSUpdate)
-                        {
-                            await ShowModal("OBS Update", $"OBS update to {versionToDownload.Version} applied successfully.");
-                            Settings.Instance.PendingOBSUpdate = false;
-                            SettingsService.SaveSettings();
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        Log.Error($"Failed to extract OBS: {ex.Message}");
-                        if (Settings.Instance.PendingOBSUpdate)
-                        {
-                            await ShowModal("OBS Update", "Failed to apply OBS update. Please try again.", "error");
-                        }
-                        throw;
-                    }
-
-                    Log.Information("OBS setup complete");
-                    return;
                 }
-                catch (Exception ex) when (!isUpdate)
+                catch (Exception ex)
                 {
-                    Log.Warning(ex, "Remote OBS installation failed; trying bundled OBS fallback");
-                    if (await TryInstallBundledOBSAsync(currentDirectory))
-                    {
-                        return;
-                    }
-
+                    Log.Error($"Failed to extract OBS: {ex.Message}");
+                    await ShowModal("OBS Update", "Failed to apply OBS update. Please try again.", "error");
                     throw;
                 }
-            }
 
-            if (!isUpdate && await TryInstallBundledOBSAsync(currentDirectory))
-            {
+                Log.Information("OBS setup complete");
                 return;
             }
 
@@ -3296,39 +4640,6 @@ namespace Segra.Backend.Recorder
             return metadata;
         }
 
-        private static async Task<bool> TryInstallBundledOBSAsync(string currentDirectory)
-        {
-            string bundledZipPath = Path.Combine(currentDirectory, BundledOBSZipRelativePath);
-            if (!File.Exists(bundledZipPath))
-            {
-                Log.Warning($"Bundled OBS fallback not found at {bundledZipPath}");
-                return false;
-            }
-
-            FileInfo bundledZipInfo = new(bundledZipPath);
-            if (bundledZipInfo.Length < 1024 * 1024)
-            {
-                string preview = await File.ReadAllTextAsync(bundledZipPath);
-                Log.Error($"Bundled OBS fallback is too small to be a real zip ({bundledZipInfo.Length} bytes). It may be a Git LFS pointer. Contents: {preview}");
-                return false;
-            }
-
-            try
-            {
-                Log.Information($"Installing bundled OBS {BundledOBSVersion} from {bundledZipPath}");
-                await SendFrontendMessage("ObsDownloadProgress", new { progress = 100, status = "bundled" });
-                ZipFile.ExtractToDirectory(bundledZipPath, currentDirectory, true);
-                InstalledOBSVersion = BundledOBSVersion;
-                Log.Information("Bundled OBS setup complete");
-                return true;
-            }
-            catch (Exception ex)
-            {
-                Log.Error(ex, $"Failed to install bundled OBS from {bundledZipPath}");
-                return false;
-            }
-        }
-
         private class GitHubFileMetadata
         {
             [System.Text.Json.Serialization.JsonPropertyName("sha")]
@@ -3354,9 +4665,9 @@ namespace Segra.Backend.Recorder
             new(StringComparer.OrdinalIgnoreCase)
             {
                 // ── NVIDIA NVENC ────────────────────────────────────
-                ["jim_nvenc"] = "NVIDIA NVENC H.264",
-                ["jim_hevc_nvenc"] = "NVIDIA NVENC H.265",
-                ["jim_av1_nvenc"] = "NVIDIA NVENC AV1",
+                ["obs_nvenc_h264_tex"] = "NVIDIA NVENC H.264",
+                ["obs_nvenc_hevc_tex"] = "NVIDIA NVENC H.265",
+                ["obs_nvenc_av1_tex"] = "NVIDIA NVENC AV1",
 
                 // ── AMD AMF ────────────────────────────────────────
                 ["h264_texture_amf"] = "AMD AMF H.264",
@@ -3381,41 +4692,87 @@ namespace Segra.Backend.Recorder
                 ["ffmpeg_openh264"] = "Software OpenH264",
             };
 
+        // One entry per group; the name column is only set for encoders offered in the UI
+        private static void LogEncoderGroup(string title, List<(string Id, bool IsHardware, string? Name)> encoders, int idWidth)
+        {
+            var rows = encoders.Select(e =>
+                $"\n    {e.Id.PadRight(idWidth)}  {(e.IsHardware ? "hardware" : "software")}{(e.Name != null ? $"  {e.Name}" : "")}");
+            Log.Information("{EncoderList}", $"{title} ({encoders.Count}):{string.Concat(rows)}");
+        }
+
         private static void SetAvailableEncodersInState()
         {
-            Log.Information("Available encoders:");
-
             // Enumerate all encoder types using ObsKit.NET
             var encoderTypes = Obs.EnumerateEncoderTypes().ToList();
-            int idx = 0;
+            var videoEncoders = new List<(string Id, bool IsHardware, string? Name)>();
+            var audioEncoders = new List<(string Id, bool IsHardware, string? Name)>();
 
-            // Several of our curated encoder ids (e.g. jim_nvenc, obs_qsv11_v2) are marked
-            // deprecated/internal by libobs despite being the ones we actually use, so this
-            // must stay a per-id EncoderInfo lookup rather than EncoderInfo.GetVideoEncoders()
-            // (which filters those out). Look up once via a map instead of once per encoder -
+            // Includes internal encoders, which are enumerated and logged too. Built once since
             // EncoderInfo.Get() re-enumerates every registered encoder internally.
             var encoderInfoById = EncoderInfo.GetAll(includeInternal: true)
                 .ToDictionary(e => e.Id, StringComparer.OrdinalIgnoreCase);
 
             foreach (var encoderId in encoderTypes)
             {
+                encoderInfoById.TryGetValue(encoderId, out var info);
+
+                // Deprecated ids are aliases that libobs reroutes to a current encoder
+                if (info?.IsDeprecated == true)
+                    continue;
+
                 EncoderFriendlyNames.TryGetValue(encoderId, out var name);
                 string friendlyName = name ?? encoderId;
-                bool isHardware = encoderInfoById.TryGetValue(encoderId, out var info) && info.IsHardware;
+                bool isHardware = info?.IsHardware == true;
 
-                Log.Information($"{idx} - {friendlyName} | {encoderId} | {(isHardware ? "Hardware" : "Software")}");
+                (info?.IsAudio == true ? audioEncoders : videoEncoders).Add((encoderId, isHardware, name));
+
                 if (name != null)
                 {
                     AppState.Instance.Codecs.Add(new Codec { InternalEncoderId = encoderId, FriendlyName = friendlyName, IsHardwareEncoder = isHardware });
                 }
-                idx++;
             }
 
-            Log.Information($"Total encoders found: {idx}");
+            int idWidth = videoEncoders.Concat(audioEncoders).Select(e => e.Id.Length).DefaultIfEmpty().Max();
+            LogEncoderGroup("Video encoders", videoEncoders, idWidth);
+            LogEncoderGroup("Audio encoders", audioEncoders, idWidth);
 
-            if (Settings.Instance.Codec == null)
+            _ = EnsureCodecAvailableAsync();
+        }
+
+        private static async Task EnsureCodecAvailableAsync()
+        {
+            // A pending migration can still rename the saved codec id
+            await MigrationService.WaitForMigrationsAsync();
+
+            static bool IsAvailable(Codec? c) =>
+                c != null && AppState.Instance.Codecs.Any(a => a.InternalEncoderId.Equals(c.InternalEncoderId, StringComparison.OrdinalIgnoreCase));
+
+            var codec = Settings.Instance.Codec;
+            var unavailable = Settings.Instance.UnavailableCodec;
+            if (unavailable != null && IsAvailable(unavailable))
+            {
+                Log.Information($"Codec '{unavailable.FriendlyName}' is available again, switched back from '{codec?.FriendlyName}'");
+                Settings.Instance.Codec = unavailable;
+                Settings.Instance.UnavailableCodec = null;
+                SettingsService.SaveSettings();
+                _ = MessageService.SendSettingsToFrontend("Codec restored");
+                return;
+            }
+
+            if (!IsAvailable(codec))
             {
                 Settings.Instance.Codec = SelectDefaultCodec(Settings.Instance.Encoder, AppState.Instance.Codecs);
+                if (codec != null)
+                {
+                    Settings.Instance.UnavailableCodec ??= codec;
+                    Log.Information($"Codec '{codec.FriendlyName}' is no longer available, switched to '{Settings.Instance.Codec?.FriendlyName}'");
+                    _ = Task.Run(() => MessageService.ShowModal(
+                        "Codec changed",
+                        $"The codec {codec.FriendlyName} is no longer available on this system, likely because the GPU was changed or disabled. Segra will use {Settings.Instance.Codec?.FriendlyName} until it is available again.",
+                        "warning"));
+                    SettingsService.SaveSettings();
+                    _ = MessageService.SendSettingsToFrontend("Codec fallback");
+                }
             }
         }
 
@@ -3448,10 +4805,10 @@ namespace Segra.Backend.Recorder
             }
             else if (encoderType == "gpu")
             {
-                // Prefer NVIDIA NVENC (jim_nvenc)
+                // Prefer NVIDIA NVENC H.264
                 selectedCodec = availableCodecs.FirstOrDefault(
                     c => c.InternalEncoderId.Equals(
-                        "jim_nvenc",
+                        "obs_nvenc_h264_tex",
                         StringComparison.OrdinalIgnoreCase
                     )
                 );

@@ -18,6 +18,12 @@ interface DropdownSelectProps {
   disabled?: boolean;
   align?: 'start' | 'end';
   size?: 'sm' | 'md' | 'lg';
+  // Replaces the selected-item label in the trigger (the chevron still renders).
+  buttonContent?: React.ReactNode;
+  // Override the automatic open direction (default: auto based on available space).
+  forceDirection?: 'up' | 'down';
+  onOpen?: () => void;
+  hideChevron?: boolean;
 }
 
 export default function DropdownSelect({
@@ -31,6 +37,10 @@ export default function DropdownSelect({
   disabled = false,
   align = 'end',
   size = 'md',
+  buttonContent,
+  forceDirection,
+  onOpen,
+  hideChevron = false,
 }: DropdownSelectProps) {
   const selected = items.find((i) => i.value === value);
   const [isOpen, setIsOpen] = useState(false);
@@ -40,6 +50,11 @@ export default function DropdownSelect({
   const [menuMaxHeight, setMenuMaxHeight] = useState<number | undefined>();
 
   const computeMenuFit = React.useCallback(() => {
+    if (forceDirection) {
+      setOpenDirection(forceDirection);
+      setMenuMaxHeight(undefined);
+      return;
+    }
     const btn = buttonRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
@@ -55,7 +70,7 @@ export default function DropdownSelect({
     }
     setOpenDirection(dir);
     setMenuMaxHeight(Math.min(260, Math.max(120, Math.floor(available - 8))));
-  }, []);
+  }, [forceDirection]);
 
   React.useEffect(() => {
     if (!isOpen) return;
@@ -84,9 +99,10 @@ export default function DropdownSelect({
   }, []);
 
   const sizeBtn = size === 'sm' ? 'btn-sm' : size === 'lg' ? 'btn-lg' : '';
-  const computedMenuClassName =
-    menuClassName ??
-    `dropdown-content menu menu-md bg-base-300 border border-base-400 rounded-box z-[999] w-full p-2 ${openDirection === 'up' ? 'mb-1' : 'mt-1'} shadow flex-nowrap`;
+  const directionMargin = openDirection === 'up' ? 'mb-1' : 'mt-1';
+  const computedMenuClassName = menuClassName
+    ? `${menuClassName} ${directionMargin}`
+    : `dropdown-content menu menu-md bg-base-300 border border-base-400 rounded-box z-[999] w-full p-2 ${directionMargin} shadow flex-nowrap`;
 
   return (
     <div
@@ -106,27 +122,34 @@ export default function DropdownSelect({
           if (!isOpen) {
             computeMenuFit();
             setIsOpen(true);
+            onOpen?.();
           } else {
             setIsOpen(false);
           }
         }}
       >
-        <span className="flex-1 text-left truncate text-base-content font-medium">
-          {selected ? selected.label : placeholder}
-        </span>
-        <motion.span
-          aria-hidden
-          className="ml-2 inline-flex items-center"
-          animate={{ rotate: isOpen ? 180 : 0 }}
-          transition={{ type: 'spring', stiffness: 300, damping: 20 }}
-        >
-          <ChevronDown size={20} />
-        </motion.span>
+        {buttonContent !== undefined ? (
+          buttonContent
+        ) : (
+          <span className="flex-1 text-left truncate text-base-content font-medium">
+            {selected ? selected.label : placeholder}
+          </span>
+        )}
+        {!hideChevron && (
+          <motion.span
+            aria-hidden
+            className={`inline-flex items-center ${buttonContent !== undefined && buttonContent !== null ? 'ml-2' : ''}`}
+            animate={{ rotate: isOpen ? 180 : 0 }}
+            transition={{ type: 'spring', stiffness: 300, damping: 20 }}
+          >
+            <ChevronDown size={20} />
+          </motion.span>
+        )}
       </button>
 
       {/* Menu (DaisyUI v5 structure) */}
       <ul
-        tabIndex={0}
+        tabIndex={-1}
         className={computedMenuClassName}
         style={menuMaxHeight ? { maxHeight: `${menuMaxHeight}px`, overflowY: 'auto' } : undefined}
       >
@@ -137,7 +160,6 @@ export default function DropdownSelect({
               <button
                 type="button"
                 className={`${itemClassName} ${isActive ? 'active !text-primary' : 'text-base-content'} w-full whitespace-nowrap`}
-                aria-current={isActive ? 'true' : undefined}
                 onClick={() => {
                   if (disabled) return;
                   onChange(item.value);

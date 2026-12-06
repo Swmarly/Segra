@@ -4,6 +4,7 @@ using Segra.Backend.Core;
 using Segra.Backend.Shared;
 using System.Globalization;
 using Segra.Backend.Core.Models;
+using Segra.Backend.Games;
 using Segra.Backend.Windows.Storage;
 
 namespace Segra.Backend.Media
@@ -56,8 +57,7 @@ namespace Segra.Backend.Media
                 Log.Information($"Found {highlightBookmarks.Count} bookmarks to include in highlight");
                 progressCallback?.Invoke(5, $"Found {highlightBookmarks.Count} moments");
 
-                double paddingBefore = Settings.Instance.HighlightPaddingBefore;
-                double paddingAfter = Settings.Instance.HighlightPaddingAfter;
+                var (paddingBefore, paddingAfter) = GameSettingsService.ResolveHighlightPadding(content.GameExePath);
                 var segments = CreateHighlightSegments(highlightBookmarks, paddingBefore, paddingAfter);
 
                 var mergedSegments = MergeOverlappingSegments(segments);
@@ -67,7 +67,7 @@ namespace Segra.Backend.Media
                 // Input files are organized by game
                 string inputGameFolder = StorageService.SanitizeGameNameForFolder(content.Game ?? "Unknown");
                 string inputFolderName = FolderNames.GetVideoFolderName(content.Type);
-                string inputFilePath = PathUtils.Combine(videoFolder, inputFolderName, inputGameFolder, $"{content.FileName}.mp4");
+                string inputFilePath = File.Exists(content.FilePath) ? content.FilePath : PathUtils.Combine(videoFolder, inputFolderName, inputGameFolder, $"{content.FileName}.mp4");
 
                 if (!File.Exists(inputFilePath))
                 {
@@ -76,12 +76,10 @@ namespace Segra.Backend.Media
                     return HighlightCreationResult.SourceFileMissing;
                 }
 
-                // Output highlights are organized by game
-                string outputGameFolder = StorageService.SanitizeGameNameForFolder(content.Game ?? "Unknown");
-                string outputFolder = PathUtils.Combine(videoFolder, FolderNames.Highlights, outputGameFolder);
+                string outputFolder = StorageService.GetOutputFolder(PathUtils.Combine(videoFolder, FolderNames.Highlights), content.Game);
                 Directory.CreateDirectory(outputFolder);
 
-                string outputFileName = $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.mp4";
+                string outputFileName = $"{DateTime.Now:yyyy-MM-dd_HH-mm-ss-fff}.mp4";
                 string outputFilePath = PathUtils.Combine(outputFolder, outputFileName);
 
                 progressCallback?.Invoke(10, "Extracting clips...");
@@ -93,9 +91,9 @@ namespace Segra.Backend.Media
                     inputFilePath,
                     outputFilePath,
                     mergedSegments,
-                    keepSeparateAudioTracks,
+                    (progress, message) => progressCallback?.Invoke(10 + (int)(progress * 80), message),
                     audioTrackNames,
-                    (progress, message) => progressCallback?.Invoke(10 + (int)(progress * 80), message)
+                    keepSeparateAudioTracks
                 );
 
                 if (!success || !File.Exists(outputFilePath))
@@ -122,6 +120,8 @@ namespace Segra.Backend.Media
                     audioTrackNames: audioTrackNames,
                     audioTrackTypes: keepSeparateAudioTracks ? content.AudioTrackTypes : null,
                     gameExePath: content.GameExePath);
+                if (highlightId == null)
+                    return HighlightCreationResult.Failed;
 
                 progressCallback?.Invoke(95, "Creating thumbnail...");
                 await ContentService.CreateThumbnail(outputFilePath, Content.ContentType.Highlight, highlightId);
@@ -204,9 +204,9 @@ namespace Segra.Backend.Media
             string inputFilePath,
             string outputFilePath,
             List<TimeSegment> segments,
-            bool keepSeparateAudioTracks = false,
+            Action<double, string>? progressCallback = null,
             List<string>? audioTrackNames = null,
-            Action<double, string>? progressCallback = null)
+            bool keepSeparateAudioTracks = true)
         {
             if (!FFmpegService.FFmpegExists())
             {
@@ -222,6 +222,8 @@ namespace Segra.Backend.Media
 
             List<string> tempFiles = new();
             string? concatFilePath = null;
+            bool outputExisted = File.Exists(outputFilePath);
+            bool succeeded = false;
 
             try
             {
@@ -242,37 +244,36 @@ namespace Segra.Backend.Media
                         "-y",
                         "-ss", segment.StartTime.ToString(CultureInfo.InvariantCulture),
                         "-t", segmentDuration.ToString(CultureInfo.InvariantCulture),
-                        "-i", inputFilePath
+                        "-i", inputFilePath,
+                        "-map", "0:v:0", "-map", keepSeparateAudioTracks ? "0:a?" : "0:a:0?",
+                        "-map_chapters", "-1",
+                        "-c", "copy",
+                        "-avoid_negative_ts", "make_zero",
                     };
-
-                    if (keepSeparateAudioTracks)
+                    // Preserve OBS track names (trak/udta/name) which ffmpeg's stream copy drops by default.
+                    if (audioTrackNames != null)
                     {
-                        arguments.AddRange(new[] { "-map", "0:v:0", "-map", "0:a?" });
-                        if (audioTrackNames != null)
+                        for (int t = 0; t < audioTrackNames.Count; t++)
                         {
-                            for (int trackIndex = 0; trackIndex < audioTrackNames.Count; trackIndex++)
+                            var name = audioTrackNames[t];
+                            if (!string.IsNullOrWhiteSpace(name))
                             {
-                                arguments.AddRange(new[] { $"-metadata:s:a:{trackIndex}", $"title={audioTrackNames[trackIndex]}" });
+                                arguments.Add($"-metadata:s:a:{t}");
+                                arguments.Add($"title={name}");
                             }
                         }
                     }
+                    arguments.Add(tempFile);
 
-                    arguments.AddRange(new[]
-                    {
-                        "-c", "copy",
-                        "-avoid_negative_ts", "make_zero",
-                        tempFile
-                    });
-
+                    tempFiles.Add(tempFile);
                     await FFmpegService.RunSimple(arguments);
 
                     if (!File.Exists(tempFile))
                     {
                         Log.Error($"Failed to extract segment {i + 1}");
-                        continue;
+                        return false;
                     }
 
-                    tempFiles.Add(tempFile);
                     processedDuration += segmentDuration;
                 }
 
@@ -289,6 +290,7 @@ namespace Segra.Backend.Media
                 {
                     File.Move(tempFiles[0], outputFilePath, overwrite: true);
                     tempFiles.Clear();
+                    succeeded = true;
                     return true;
                 }
 
@@ -296,8 +298,6 @@ namespace Segra.Backend.Media
                 var concatLines = tempFiles.Select(FFmpegService.BuildConcatListLine);
                 await File.WriteAllLinesAsync(concatFilePath, concatLines);
 
-                // Concatenate all segments. For separate audio tracks, keep video copied but
-                // re-encode audio so every mapped track survives the concat cleanly.
                 var concatArguments = new List<string>
                 {
                     "-y",
@@ -320,13 +320,6 @@ namespace Segra.Backend.Media
                         "-b:a", Settings.Instance.ClipAudioQuality
                     });
 
-                    if (audioTrackNames != null)
-                    {
-                        for (int trackIndex = 0; trackIndex < audioTrackNames.Count; trackIndex++)
-                        {
-                            concatArguments.AddRange(new[] { $"-metadata:s:a:{trackIndex}", $"title={audioTrackNames[trackIndex]}" });
-                        }
-                    }
                 }
                 else
                 {
@@ -336,19 +329,32 @@ namespace Segra.Backend.Media
                 concatArguments.AddRange(new[]
                 {
                     "-movflags", "+faststart",
-                    outputFilePath
                 });
+                if (audioTrackNames != null)
+                {
+                    for (int t = 0; t < audioTrackNames.Count; t++)
+                    {
+                        var name = audioTrackNames[t];
+                        if (!string.IsNullOrWhiteSpace(name))
+                        {
+                            concatArguments.Add($"-metadata:s:a:{t}");
+                            concatArguments.Add($"title={name}");
+                        }
+                    }
+                }
+                concatArguments.Add(outputFilePath);
                 await FFmpegService.RunSimple(concatArguments);
 
                 progressCallback?.Invoke(1.0, "Done");
-                return File.Exists(outputFilePath);
+                succeeded = File.Exists(outputFilePath);
+                return succeeded;
             }
             catch (FFmpegException ffEx)
             {
                 Log.Error(ffEx, "Error extracting and concatenating segments");
                 _ = MessageService.ShowModal(
                     "Highlight creation failed",
-                    FFmpegErrors.DescribeForUser(ffEx.ExitCode),
+                    FFmpegErrors.DescribeForUser(ffEx),
                     "error");
                 return false;
             }
@@ -368,6 +374,12 @@ namespace Segra.Backend.Media
                 if (!string.IsNullOrEmpty(concatFilePath))
                 {
                     try { File.Delete(concatFilePath); }
+                    catch { /* ignore cleanup errors */ }
+                }
+
+                if (!succeeded && !outputExisted)
+                {
+                    try { File.Delete(outputFilePath); }
                     catch { /* ignore cleanup errors */ }
                 }
             }

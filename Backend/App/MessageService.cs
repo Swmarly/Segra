@@ -3,6 +3,7 @@ using System.Net;
 using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Segra.Backend.Auth;
 using Segra.Backend.Core;
 using Segra.Backend.Games;
@@ -13,17 +14,52 @@ using System.Net.WebSockets;
 using Segra.Backend.Recorder;
 using Segra.Backend.Core.Models;
 using Segra.Backend.Windows.Storage;
+#if WINDOWS
+using Segra.Backend.Windows.Input.HotkeyBroker;
+using Segra.Backend.Windows.Codecs;
+#endif
 
 namespace Segra.Backend.App
 {
     public static class MessageService
     {
         private static WebSocket? activeWebSocket;
+        // Serializes SendAsync only; waiting for a frontend happens outside this lock.
         private static readonly SemaphoreSlim sendLock = new SemaphoreSlim(1, 1);
+        private static readonly object connectionGate = new();
+        private static TaskCompletionSource connectedSignal = NewConnectedSignal();
         private static readonly JsonSerializerOptions jsonOptions = new JsonSerializerOptions
         {
             PropertyNamingPolicy = JsonNamingPolicy.CamelCase
         };
+
+        // How long a one-shot message waits for a frontend to connect before being dropped.
+        private const int ConnectGraceMs = 10000;
+
+        // Rebuilt by the NewConnection handler, so skipping them while no frontend is connected loses nothing.
+        private static readonly HashSet<string> ResentOnConnect = new(StringComparer.Ordinal)
+        {
+            "State",
+            "Settings",
+            "GameList",
+            "AppVersion",
+            "UpdateProgress",
+            "ReleaseNotes",
+            "pong",
+            "RecordingPreviewState",
+            "RecordingPreviewFrame",
+            "WaveformCreated",
+            "MigrationStatus"
+        };
+
+        private const int MaxPendingModals = 10;
+        private static readonly List<PendingModal> pendingModals = new();
+        private sealed record PendingModal(string Title, string? Subtitle, string Description, string Type);
+
+        private static readonly object stateSendGate = new();
+        private static bool stateDirty;
+        private static bool statePumpRunning;
+        private static Task statePump = Task.CompletedTask;
 
         public static async Task HandleMessage(string message)
         {
@@ -40,15 +76,16 @@ namespace Segra.Backend.App
                 return;
             }
 
-            if (!message.Contains("\"Method\":\"NativePlaybackAudioPcm\"", StringComparison.Ordinal))
-            {
-                Log.Information("Websocket message received: " + GeneralUtils.RedactSensitiveInfo(message));
-            }
-
             try
             {
                 var jsonDoc = JsonDocument.Parse(message);
                 var root = jsonDoc.RootElement;
+                string? loggedMethod = root.TryGetProperty("Method", out JsonElement loggedMethodElement) && loggedMethodElement.ValueKind == JsonValueKind.String
+                    ? loggedMethodElement.GetString()
+                    : null;
+                // Sent on every player open and close
+                if (loggedMethod != "VideoViewState")
+                    Log.Information("Websocket message received: " + GeneralUtils.RedactSensitiveInfo(message));
 
                 if (root.TryGetProperty("Method", out JsonElement methodElement))
                 {
@@ -62,9 +99,6 @@ namespace Segra.Backend.App
 
                     switch (method)
                     {
-                        case "RefreshAudioSources":
-                            AppState.Instance.UpdateAudioDevices();
-                            break;
                         case "ToggleFullscreen":
                             if (root.TryGetProperty("Parameters", out var fsParams) &&
                                 fsParams.TryGetProperty("enabled", out var enabledEl))
@@ -80,71 +114,15 @@ namespace Segra.Backend.App
                                 }
                             }
                             break;
-                        case "SyncNativePlaybackAudio":
-                            if (root.TryGetProperty("Parameters", out var nativeAudioParams))
-                            {
-                                string? filePath = nativeAudioParams.TryGetProperty("FilePath", out var nativeAudioPathEl)
-                                    ? nativeAudioPathEl.GetString()
-                                    : null;
-                                double timeSeconds = nativeAudioParams.TryGetProperty("Time", out var nativeAudioTimeEl)
-                                    ? nativeAudioTimeEl.GetDouble()
-                                    : 0;
-                                bool playing = nativeAudioParams.TryGetProperty("Playing", out var nativeAudioPlayingEl)
-                                    && nativeAudioPlayingEl.GetBoolean();
-                                float volume = nativeAudioParams.TryGetProperty("Volume", out var nativeAudioVolumeEl)
-                                    ? nativeAudioVolumeEl.GetSingle()
-                                    : 1;
-                                bool muted = nativeAudioParams.TryGetProperty("Muted", out var nativeAudioMutedEl)
-                                    && nativeAudioMutedEl.GetBoolean();
-                                double playbackRate = nativeAudioParams.TryGetProperty("PlaybackRate", out var nativeAudioRateEl)
-                                    ? nativeAudioRateEl.GetDouble()
-                                    : 1;
-                                bool forceSeek = nativeAudioParams.TryGetProperty("ForceSeek", out var nativeAudioForceSeekEl)
-                                    && nativeAudioForceSeekEl.GetBoolean();
-
-                                NativePlaybackAudioService.Sync(
-                                    filePath,
-                                    timeSeconds,
-                                    playing,
-                                    volume,
-                                    muted,
-                                    playbackRate,
-                                    forceSeek);
-                            }
-                            break;
-                        case "StartNativePlaybackPcm":
-                            if (root.TryGetProperty("Parameters", out var nativePcmStartParams))
-                            {
-                                int sampleRate = nativePcmStartParams.TryGetProperty("SampleRate", out var sampleRateEl)
-                                    ? sampleRateEl.GetInt32()
-                                    : 48000;
-                                int channels = nativePcmStartParams.TryGetProperty("Channels", out var channelsEl)
-                                    ? channelsEl.GetInt32()
-                                    : 2;
-
-                                NativePlaybackAudioService.StartPcmStream(sampleRate, channels);
-                            }
-                            break;
-                        case "NativePlaybackAudioPcm":
-                            if (root.TryGetProperty("Parameters", out var nativePcmParams))
-                            {
-                                string? pcm = nativePcmParams.TryGetProperty("Pcm", out var pcmEl)
-                                    ? pcmEl.GetString()
-                                    : null;
-                                NativePlaybackAudioService.PushPcm(pcm);
-                            }
-                            break;
-                        case "StopNativePlaybackPcm":
-                            NativePlaybackAudioService.StopPcmStream();
-                            break;
-                        case "StopNativeFilePlaybackAudio":
-                            NativePlaybackAudioService.StopFilePlayback();
-                            break;
                         case "Login":
                             root.TryGetProperty("Parameters", out JsonElement loginParameterElement);
                             string accessToken = loginParameterElement.GetProperty("accessToken").GetString()!;
                             string refreshToken = loginParameterElement.GetProperty("refreshToken").GetString()!;
-                            _ = Task.Run(() => AuthService.Login(accessToken, refreshToken));
+                            _ = Task.Run(() =>
+                            {
+                                AuthService.Login(accessToken, refreshToken);
+                                UploadService.CheckStaleUploads();
+                            });
                             break;
                         case "Logout":
                             _ = Task.Run(AuthService.Logout);
@@ -166,6 +144,25 @@ namespace Segra.Backend.App
                             root.TryGetProperty("Parameters", out JsonElement clipParameterElement);
                             _ = Task.Run(() => HandleCreateClip(clipParameterElement));
                             break;
+                        case "OpenRecordingSnapshot":
+                            _ = Task.Run(HandleOpenRecordingSnapshot);
+                            break;
+                        case "VideoViewState":
+                            if (root.TryGetProperty("Parameters", out JsonElement videoViewElement) &&
+                                videoViewElement.TryGetProperty("FilePath", out JsonElement videoViewPathElement) &&
+                                videoViewElement.TryGetProperty("Open", out JsonElement videoViewOpenElement))
+                            {
+                                HandleVideoViewState(videoViewPathElement.GetString(), videoViewOpenElement.GetBoolean());
+                            }
+                            break;
+                        case "MergeContent":
+                            root.TryGetProperty("Parameters", out JsonElement mergeParameterElement);
+                            _ = Task.Run(() => HandleMergeContent(mergeParameterElement));
+                            break;
+                        case "CheckMerge":
+                            root.TryGetProperty("Parameters", out JsonElement checkMergeParameterElement);
+                            _ = Task.Run(() => HandleCheckMerge(checkMergeParameterElement));
+                            break;
                         case "CreateAiClip":
                             root.TryGetProperty("Parameters", out JsonElement aiClipParameterElement);
                             _ = Task.Run(() => HandleCreateAiClip(aiClipParameterElement));
@@ -185,6 +182,20 @@ namespace Segra.Backend.App
                             Log.Information("CheckForUpdates command received.");
                             _ = Task.Run(() => UpdateService.UpdateAppIfNecessary(forceCheck: true));
                             break;
+#if WINDOWS
+                        case "InstallHotkeyBroker":
+                            _ = Task.Run(HotkeyBrokerSetup.InstallAsync);
+                            break;
+                        case "InstallHevcExtension":
+                            _ = Task.Run(HevcExtensionInstaller.InstallAsync);
+                            break;
+                        case "RestartApp":
+                            _ = Task.Run(() => Program.Restart("requested by the user", minimized: false));
+                            break;
+                        case "GetRunningApps":
+                            _ = Task.Run(SendRunningApps);
+                            break;
+#endif
                         case "DeleteContent":
                             root.TryGetProperty("Parameters", out JsonElement deleteContentParameterElement);
                             _ = Task.Run(() => HandleDeleteContent(deleteContentParameterElement));
@@ -199,9 +210,9 @@ namespace Segra.Backend.App
                             break;
                         case "CancelUpload":
                             if (root.TryGetProperty("Parameters", out var cancelUploadParams) &&
-                                cancelUploadParams.TryGetProperty("fileName", out var uploadFileName))
+                                cancelUploadParams.TryGetProperty("uploadId", out var uploadIdElement))
                             {
-                                UploadService.CancelUpload(uploadFileName.GetString()!);
+                                UploadService.CancelUpload(uploadIdElement.GetString()!);
                             }
                             break;
                         case "OpenFileLocation":
@@ -274,6 +285,14 @@ namespace Segra.Backend.App
                         case "SelectGameExecutable":
                             await HandleSelectGameExecutable();
                             break;
+                        case "SelectRunningGameExecutable":
+                            if (root.TryGetProperty("Parameters", out JsonElement runningExeParams) &&
+                                runningExeParams.TryGetProperty("Path", out JsonElement runningExePath) &&
+                                runningExePath.ValueKind == JsonValueKind.String)
+                            {
+                                await HandleSelectGameExecutable(runningExePath.GetString());
+                            }
+                            break;
                         case "StartRecording":
                             if (AppState.Instance.Recording != null || AppState.Instance.PreRecording != null)
                             {
@@ -284,17 +303,30 @@ namespace Segra.Backend.App
                             _ = Task.Run(() => OBSService.StartRecording(startManually: true));
                             break;
                         case "StopRecording":
-                            _ = Task.Run(OBSService.StopRecording);
+                            _ = Task.Run(() => OBSService.StopRecording(userRequested: true));
+                            break;
+                        case "RefreshWebcams":
+                            _ = Task.Run(AppState.Instance.UpdateWebcams);
                             break;
                         case "RefreshStorageStats":
                             StorageService.UpdateRecordingDriveSpaceInState();
                             break;
                         case "NewConnection":
                             Log.Information("NewConnection command received.");
+                            // A reloaded frontend has no open views
+                            lock (_viewCounts)
+                                _viewCounts.Clear();
+                            MatchSplitService.DeletePendingOriginal();
+
+                            // Sent over Photino's channel when the socket opens, so it can arrive before the socket is registered
+                            await WaitForConnectionAsync(ConnectGraceMs);
+
                             await SendSettingsToFrontend("New connection");
                             await SendStateToFrontend("New connection");
 
-                            await SendGameList();
+                            // Empty until games.json has loaded, which sends the list itself
+                            if (GameUtils.GetGameList().Count > 0)
+                                await SendGameList();
 
                             // canSelfUpdate: false on Linux/Flatpak, where the package manager owns updates.
                             // Informational version, not GetName().Version: it keeps the -beta.N suffix,
@@ -314,6 +346,8 @@ namespace Segra.Backend.App
                             });
 
                             await UpdateService.SendCurrentUpdateProgressToFrontend();
+                            await SendFrontendMessage("MigrationStatus", MigrationService.Status);
+                            await FlushPendingModalsAsync();
                             _ = Task.Run(() => UpdateService.GetReleaseNotes());
                             break;
                         case "SetVideoLocation":
@@ -323,6 +357,31 @@ namespace Segra.Backend.App
                         case "SetCacheLocation":
                             await SetCacheLocationAsync();
                             Log.Information("SetCacheLocation command received.");
+                            break;
+                        case "SetHotkeysPaused":
+                            root.TryGetProperty("Parameters", out JsonElement hotkeysPausedElement);
+                            Segra.Backend.Windows.Input.HotkeyCaptureService.SetPaused(
+                                hotkeysPausedElement.ValueKind == JsonValueKind.Object
+                                && hotkeysPausedElement.TryGetProperty("paused", out JsonElement pausedElement)
+                                && pausedElement.ValueKind == JsonValueKind.True);
+                            break;
+                        case "ResetScreenSelection":
+                            Settings.Instance.PipeWireRestoreToken = null;
+                            SettingsService.SaveSettings();
+                            _ = SendSettingsToFrontend("Screen selection reset");
+                            Log.Information("Cleared the saved screen-share choice; the next display capture asks again");
+                            break;
+                        case "AnswerDiscordPresencePrompt":
+                            bool enablePresence = root.TryGetProperty("Parameters", out JsonElement presenceAnswer)
+                                && presenceAnswer.ValueKind == JsonValueKind.Object
+                                && presenceAnswer.TryGetProperty("enable", out JsonElement enableElement)
+                                && enableElement.ValueKind == JsonValueKind.True;
+                            Log.Information($"Discord Rich Presence prompt answered: {(enablePresence ? "enable" : "keep disabled")}");
+                            Settings.Instance.DiscordRichPresence = enablePresence;
+                            Settings.Instance.DiscordRichPresencePromptPending = false;
+                            SettingsService.SaveSettings();
+                            DiscordPresenceService.Refresh();
+                            _ = SendSettingsToFrontend("Discord Rich Presence prompt answered");
                             break;
                         case "UpdateSettings":
                             root.TryGetProperty("Parameters", out JsonElement settingsParameterElement);
@@ -344,6 +403,10 @@ namespace Segra.Backend.App
                             await ContentService.HandleRenameContent(renameContentParameterElement);
                             Log.Information("RenameContent command received.");
                             break;
+                        case "SetWebcamLayer":
+                            root.TryGetProperty("Parameters", out JsonElement webcamLayerParameterElement);
+                            _ = Task.Run(() => ContentService.HandleSetWebcamLayer(webcamLayerParameterElement));
+                            break;
                         case "ImportFile":
                             root.TryGetProperty("Parameters", out JsonElement importParameterElement);
                             _ = Task.Run(() => ImportService.HandleImportFile(importParameterElement));
@@ -352,6 +415,9 @@ namespace Segra.Backend.App
                         case "MigrateContent":
                             _ = Task.Run(ContentMigrationService.HandleMigrateContent);
                             Log.Information("MigrateContent command received.");
+                            break;
+                        case "CancelContentMigration":
+                            ContentMigrationService.Cancel();
                             break;
                         case "StorageWarningConfirm":
                             root.TryGetProperty("Parameters", out JsonElement storageWarningParameterElement);
@@ -451,7 +517,7 @@ namespace Segra.Backend.App
 
                     if (content != null && !string.IsNullOrEmpty(content.FilePath))
                     {
-                        await ContentService.DeleteContent(content.FilePath, content.Type, content.Id, sendToFrontend: false);
+                        await ContentService.DeleteContent(content.FilePath, content.Type, content.Id, reloadState: false);
                         Log.Information($"Deleted content: {content.FileName}");
                     }
                     else
@@ -481,7 +547,13 @@ namespace Segra.Backend.App
                 {
                     HttpListenerContext context = await listener.GetContextAsync();
 
-                    if (context.Request.IsWebSocketRequest)
+                    string? origin = context.Request.Headers["Origin"];
+                    if (context.Request.IsWebSocketRequest && origin != null && !Api.ContentServer.IsLocalOrigin(origin))
+                    {
+                        context.Response.StatusCode = 403;
+                        context.Response.Close();
+                    }
+                    else if (context.Request.IsWebSocketRequest)
                     {
                         Log.Information("Received WebSocket connection request");
 
@@ -492,10 +564,11 @@ namespace Segra.Backend.App
                         }
 
                         HttpListenerWebSocketContext wsContext = await context.AcceptWebSocketAsync(null);
-                        activeWebSocket = wsContext.WebSocket;
+                        WebSocket socket = wsContext.WebSocket;
+                        SetActiveSocket(socket);
 
                         Log.Information("WebSocket connection established");
-                        await HandleWebSocketAsync(activeWebSocket);
+                        await HandleWebSocketAsync(socket);
                     }
                     else
                     {
@@ -515,38 +588,109 @@ namespace Segra.Backend.App
             }
         }
 
-        public static async Task SendFrontendMessage(string method, object content)
+        private static TaskCompletionSource NewConnectedSignal() =>
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        private static WebSocket? GetOpenSocket()
         {
-            await sendLock.WaitAsync();
+            lock (connectionGate)
+            {
+                return activeWebSocket?.State == WebSocketState.Open ? activeWebSocket : null;
+            }
+        }
+
+        private static void SetActiveSocket(WebSocket socket)
+        {
+            lock (connectionGate)
+            {
+                activeWebSocket = socket;
+                connectedSignal.TrySetResult();
+            }
+        }
+
+        private static void ClearActiveSocket(WebSocket socket)
+        {
+            lock (connectionGate)
+            {
+                if (!ReferenceEquals(activeWebSocket, socket))
+                    return;
+
+                activeWebSocket = null;
+                connectedSignal = NewConnectedSignal();
+            }
+        }
+
+        // All callers share one signal, so a burst of messages waits once rather than once each.
+        private static async Task<WebSocket?> WaitForConnectionAsync(int timeoutMs)
+        {
+            Task connected;
+            lock (connectionGate)
+            {
+                if (activeWebSocket?.State == WebSocketState.Open)
+                    return activeWebSocket;
+
+                connected = connectedSignal.Task;
+            }
+
             try
             {
-                // Wait for up to 10 seconds for the websocket to be open
-                int maxWaitTimeMs = 10000;
-                int waitIntervalMs = 100;
-                int elapsedTime = 0;
+                await connected.WaitAsync(TimeSpan.FromMilliseconds(timeoutMs));
+            }
+            catch (TimeoutException)
+            {
+                return null;
+            }
 
-                while ((activeWebSocket == null || activeWebSocket.State != WebSocketState.Open)
-                    && elapsedTime < maxWaitTimeMs)
+            return GetOpenSocket();
+        }
+
+        public static async Task SendFrontendMessage(string method, object content)
+        {
+            if (GetOpenSocket() == null)
+            {
+                if (ResentOnConnect.Contains(method))
                 {
-                    await Task.Delay(waitIntervalMs);
-                    elapsedTime += waitIntervalMs;
+                    return;
                 }
 
-                if (activeWebSocket?.State == WebSocketState.Open)
+                if (await WaitForConnectionAsync(ConnectGraceMs) == null)
                 {
-                    var message = new { method, content };
-                    byte[] buffer = JsonSerializer.SerializeToUtf8Bytes(message, jsonOptions);
-                    await activeWebSocket.SendAsync(
-                        buffer,
-                        WebSocketMessageType.Text,
-                        endOfMessage: true,
-                        cancellationToken: CancellationToken.None
-                    );
+                    Log.Warning($"Dropped '{method}' message: no frontend connected within {ConnectGraceMs / 1000}s");
+                    return;
                 }
+            }
+
+            byte[] buffer;
+            try
+            {
+                buffer = JsonSerializer.SerializeToUtf8Bytes(new { method, content }, jsonOptions);
             }
             catch (Exception ex)
             {
-                Log.Error($"Error sending message: {ex.Message}");
+                Log.Error($"Error serializing '{method}' message: {ex.Message}");
+                return;
+            }
+
+            await sendLock.WaitAsync();
+            try
+            {
+                WebSocket? socket = GetOpenSocket();
+                if (socket == null)
+                {
+                    Log.Warning($"Dropped '{method}' message: frontend disconnected before it was sent");
+                    return;
+                }
+
+                await socket.SendAsync(
+                    buffer,
+                    WebSocketMessageType.Text,
+                    endOfMessage: true,
+                    cancellationToken: CancellationToken.None
+                );
+            }
+            catch (Exception ex)
+            {
+                Log.Error($"Error sending '{method}' message: {ex.Message}");
             }
             finally
             {
@@ -562,16 +706,87 @@ namespace Segra.Backend.App
                 type = "info";
             }
 
-            var modalContent = new
+            if (GetOpenSocket() == null)
             {
-                title,
-                subtitle,
-                description,
-                type
-            };
+                QueuePendingModal(new PendingModal(title, subtitle, description, type));
 
-            await SendFrontendMessage("ShowModal", modalContent);
+                // A frontend may have connected in between; don't leave the modal waiting for the next one.
+                if (GetOpenSocket() != null)
+                    await FlushPendingModalsAsync();
+                return;
+            }
+
+            await SendFrontendMessage("ShowModal", new { title, subtitle, description, type });
             Log.Information($"Sent modal to frontend: {title} ({type})");
+        }
+
+        private static void QueuePendingModal(PendingModal modal)
+        {
+            lock (pendingModals)
+            {
+                if (pendingModals.Any(m => m.Title == modal.Title && m.Description == modal.Description))
+                {
+                    Log.Information($"Modal '{modal.Title}' is already queued for the next frontend connection");
+                    return;
+                }
+
+                if (pendingModals.Count >= MaxPendingModals)
+                {
+                    Log.Warning($"Discarding oldest queued modal '{pendingModals[0].Title}' to stay within {MaxPendingModals} pending modals");
+                    pendingModals.RemoveAt(0);
+                }
+
+                pendingModals.Add(modal);
+                Log.Information($"No frontend connected; queued modal '{modal.Title}' ({modal.Type}) for the next connection");
+            }
+        }
+
+        private static async Task FlushPendingModalsAsync()
+        {
+            List<PendingModal> toSend;
+            lock (pendingModals)
+            {
+                if (pendingModals.Count == 0)
+                    return;
+
+                toSend = new List<PendingModal>(pendingModals);
+                pendingModals.Clear();
+            }
+
+            Log.Information($"Sending {toSend.Count} modal(s) queued while no frontend was connected");
+            foreach (var modal in toSend)
+            {
+                await SendFrontendMessage("ShowModal", new
+                {
+                    title = modal.Title,
+                    subtitle = modal.Subtitle,
+                    description = modal.Description,
+                    type = modal.Type
+                });
+            }
+        }
+
+        // Settings a recording reads when it starts; the frontend compares these to show pending changes
+        private static readonly string[] RecordingStartSettingKeys =
+        [
+            "recordingMode", "resolution", "frameRate", "rateControl", "bitrate", "minBitrate", "maxBitrate",
+            "crfValue", "cqLevel", "encoder", "codec", "stretch4By3", "enableHdr", "replayBufferDuration",
+            "replayBufferMaxSize", "inputDevices", "outputDevices", "forceMonoInputSources", "inputNoiseSuppression",
+            "enableSeparateAudioTracks", "audioOutputMode", "applicationAudioCaptures", "gameIntegrations",
+            "webcamEnabled", "webcamDeviceId", "discardSessionsWithoutBookmarks", "splitSessionsIntoMatches"
+        ];
+
+        // Serialized exactly like the Settings message so the frontend can compare values directly
+        public static JsonObject GetRecordingStartSettings()
+        {
+            var settings = JsonSerializer.SerializeToNode(Settings.Instance, jsonOptions)!.AsObject();
+            var snapshot = new JsonObject();
+            foreach (var key in RecordingStartSettingKeys)
+            {
+                if (settings[key] is { } value)
+                    snapshot[key] = value.DeepClone();
+            }
+            return snapshot;
         }
 
         public static async Task SendSettingsToFrontend(string cause)
@@ -583,13 +798,48 @@ namespace Segra.Backend.App
             await SendFrontendMessage("Settings", Settings.Instance);
         }
 
-        public static async Task SendStateToFrontend(string cause)
+        // One push in flight at a time; changes made meanwhile are folded into the next push.
+        // The returned task completes once a push that includes this change has been sent.
+        public static Task SendStateToFrontend(string cause)
         {
             if (!Program.hasLoadedInitialSettings || Settings.Instance._isBulkUpdating)
-                return;
+                return Task.CompletedTask;
 
             Log.Information("Sending state to frontend ({Cause})", cause);
-            await SendFrontendMessage("State", AppState.Instance);
+
+            lock (stateSendGate)
+            {
+                stateDirty = true;
+                if (!statePumpRunning)
+                {
+                    statePumpRunning = true;
+                    statePump = Task.Run(PumpStateAsync);
+                }
+
+                return statePump;
+            }
+        }
+
+        private static async Task PumpStateAsync()
+        {
+            while (true)
+            {
+                lock (stateSendGate)
+                {
+                    stateDirty = false;
+                }
+
+                await SendFrontendMessage("State", AppState.Instance);
+
+                lock (stateSendGate)
+                {
+                    if (stateDirty)
+                        continue;
+
+                    statePumpRunning = false;
+                    return;
+                }
+            }
         }
 
         public static async Task SendGameList()
@@ -606,6 +856,26 @@ namespace Segra.Backend.App
                 await SendFrontendMessage("GameList", new List<object>());
             }
         }
+
+#if WINDOWS
+        private static async Task SendRunningApps()
+        {
+            try
+            {
+                var apps = Windows.Display.WindowUtils.GetRunningApps();
+                // Icons for saved apps, so they still show one when not running
+                var savedIcons = Settings.Instance.ApplicationAudioCaptures
+                    .Where(a => !string.IsNullOrEmpty(a.Path))
+                    .DistinctBy(a => a.Exe, StringComparer.OrdinalIgnoreCase)
+                    .ToDictionary(a => a.Exe, a => IconUtils.GetExeIconDataUrl(a.Path!), StringComparer.OrdinalIgnoreCase);
+                await SendFrontendMessage("RunningApps", new { apps, savedIcons });
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to list running apps");
+            }
+        }
+#endif
 
         private static async Task HandleCreateAiClip(JsonElement message)
         {
@@ -704,6 +974,122 @@ namespace Segra.Backend.App
             }
         }
 
+        // The session being recorded as last opened, so clips can be made from it
+        public static Content? LiveContent { get; private set; }
+
+        // Open views per file. Messages are handled concurrently, so a count stays right in any order.
+        private static readonly Dictionary<string, int> _viewCounts = new(StringComparer.OrdinalIgnoreCase);
+        // A snapshot sent to the player that hasn't reported its view yet
+        private static string? _openingFilePath;
+
+        public static bool IsViewing(string filePath)
+        {
+            string key = PathUtils.Normalize(filePath);
+            lock (_viewCounts)
+                return _viewCounts.GetValueOrDefault(key) > 0 || (_openingFilePath != null && string.Equals(_openingFilePath, key, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private static void HandleVideoViewState(string? filePath, bool open)
+        {
+            if (string.IsNullOrEmpty(filePath))
+                return;
+            string key = PathUtils.Normalize(filePath);
+            lock (_viewCounts)
+            {
+                if (string.Equals(_openingFilePath, key, StringComparison.OrdinalIgnoreCase))
+                    _openingFilePath = null;
+                int count = _viewCounts.GetValueOrDefault(key) + (open ? 1 : -1);
+                if (count == 0)
+                    _viewCounts.Remove(key);
+                else
+                    _viewCounts[key] = count;
+            }
+            if (!open)
+            {
+                // Waits out a remount of the same view before deleting
+                _ = Task.Delay(2000).ContinueWith(_ => MatchSplitService.DeletePendingOriginal());
+                BackgroundWork.ScheduleMemoryRelease();
+            }
+        }
+
+        // Builds a normal MP4 index for the in-progress Hybrid MP4 session, served without copying the file.
+        // A session that is still being saved is complete on disk and served as is.
+        private static async Task HandleOpenRecordingSnapshot()
+        {
+            var recording = AppState.Instance.Recording ?? OBSService.FinishingSession;
+            bool finished = AppState.Instance.Recording == null;
+            // After a split only the file being written can be watched, with times moved to its start
+            (string? source, TimeSpan fileStart) = recording?.CurrentFile ?? (null, TimeSpan.Zero);
+            if (recording == null || string.IsNullOrEmpty(source) || !File.Exists(source))
+            {
+                await SendFrontendMessage("RecordingSnapshotFailed", new { message = "No session recording is in progress." });
+                return;
+            }
+
+            string waveformDir = FolderNames.GetWaveformsFolderPath(Content.ContentType.Session);
+            if (Directory.Exists(waveformDir))
+            {
+                foreach (var old in Directory.GetFiles(waveformDir, "live-*.peaks.json"))
+                {
+                    try { File.Delete(old); } catch { }
+                }
+            }
+
+            try
+            {
+                long dataLength;
+                TimeSpan duration;
+                if (finished)
+                {
+                    dataLength = new FileInfo(source).Length;
+                    duration = await FFmpegService.GetVideoDuration(source);
+                }
+                else
+                {
+                    var started = DateTime.Now;
+                    var live = await Task.Run(() => LiveMp4.Build(source));
+                    LiveMp4.Current = live;
+                    Log.Information($"Live index built in {(DateTime.Now - started).TotalMilliseconds:F0} ms ({live.Duration}, {live.Header.Length / 1024} KB index)");
+                    dataLength = live.DataLength;
+                    duration = live.Duration;
+                }
+
+                var content = new Content
+                {
+                    Id = $"live-{Guid.NewGuid()}",
+                    Type = Content.ContentType.Session,
+                    Game = recording!.Game,
+                    Bookmarks = recording.GetBookmarks()
+                        .Where(b => b.Time >= fileStart)
+                        .Select(b => new Bookmark { Type = b.Type, Subtype = b.Subtype, Time = b.Time - fileStart })
+                        .ToList(),
+                    Matches = recording.GetMatches().Where(m => m.EndTime > fileStart).Select(m => { var shifted = m.Shifted(-fileStart); shifted.StartTime = shifted.StartTime < TimeSpan.Zero ? TimeSpan.Zero : shifted.StartTime; return shifted; }).ToList() is { Count: > 0 } matches ? matches : null,
+                    FileName = Path.GetFileNameWithoutExtension(source),
+                    FilePath = source,
+                    FileSizeKb = dataLength / 1024,
+                    FileSize = $"{dataLength / 1048576.0:F0} MB",
+                    Duration = duration,
+                    CreatedAt = recording.StartTime + fileStart,
+                    AudioTrackNames = recording.AudioTrackNames,
+                    AudioTrackTypes = recording.AudioTrackTypes,
+                };
+                LiveContent = content;
+                lock (_viewCounts)
+                    _openingFilePath = PathUtils.Normalize(source);
+                await SendFrontendMessage("RecordingSnapshotReady", content);
+
+                // The video page refetches its waveform on WaveformCreated
+                if (Settings.Instance.ShowAudioWaveformInTimeline)
+                    _ = Task.Run(() => ContentService.CreateWaveformFile(source, Content.ContentType.Session, content.Id));
+            }
+            catch (Exception ex)
+            {
+                Log.Error(ex, "Failed to open the session being recorded");
+                await SendFrontendMessage("RecordingSnapshotFailed", new { message = "Could not open the recording." });
+                await ShowModal("Could not open the recording", "The session being recorded could not be opened. Check the log for more details.", "error");
+            }
+        }
+
         private static async Task HandleCreateClip(JsonElement message)
         {
             Log.Information($"{message}");
@@ -723,7 +1109,8 @@ namespace Segra.Backend.App
                         double startTime = startTimeElement.GetDouble();
                         double endTime = endTimeElement.GetDouble();
 
-                        Content? content = AppState.Instance.Content.FirstOrDefault(c => c.Id == contentId);
+                        Content? content = AppState.Instance.Content.FirstOrDefault(c => c.Id == contentId)
+                            ?? (LiveContent?.Id == contentId ? LiveContent : null);
 
                         if (content == null)
                         {
@@ -777,6 +1164,59 @@ namespace Segra.Backend.App
                 Log.Information("Segments property not found in CreateClip message.");
             }
         }
+
+        // Joins whole videos, in the given order, into a new session (sessions) or a new clip (the rest)
+        private static async Task HandleMergeContent(JsonElement message)
+        {
+            Log.Information($"MergeContent: {message}");
+
+            List<string> ids = ReadIds(message);
+            List<Content> contents = FindContents(ids);
+            if (contents.Count != ids.Count)
+            {
+                Log.Warning($"{ids.Count - contents.Count} of the videos to merge were not found in state");
+            }
+
+            if (contents.Count > 0 && contents.All(c => c.Type == Content.ContentType.Session))
+            {
+                await ClipService.MergeSessions(contents);
+                return;
+            }
+
+            var segments = contents.Select((content, i) => new Segment
+            {
+                Id = i,
+                Type = content.Type.ToString(),
+                ContentId = content.Id,
+                StartTime = 0,
+                EndTime = content.Duration.TotalSeconds,
+                FileName = content.FileName,
+                FilePath = content.FilePath,
+                Game = content.Game,
+                IgdbId = content.IgdbId
+            }).ToList();
+
+            await ClipService.CreateClips(segments, copyMatchingVideo: true);
+        }
+
+        // Tells the frontend whether merging the selected videos would have to re-encode them
+        private static async Task HandleCheckMerge(JsonElement message)
+        {
+            List<string> ids = ReadIds(message);
+            List<Content> contents = FindContents(ids);
+            bool fast = contents.Count == ids.Count && await ClipService.CanMergeWithoutReencoding(contents);
+            await SendFrontendMessage("MergeCheck", new { ids, fast });
+        }
+
+        private static List<string> ReadIds(JsonElement message) =>
+            message.ValueKind == JsonValueKind.Object &&
+            message.TryGetProperty("Ids", out JsonElement idsElement) &&
+            idsElement.ValueKind == JsonValueKind.Array
+                ? idsElement.EnumerateArray().Select(e => e.GetString()).OfType<string>().ToList()
+                : [];
+
+        private static List<Content> FindContents(List<string> ids) =>
+            ids.Select(id => AppState.Instance.Content.FirstOrDefault(c => c.Id == id)).OfType<Content>().ToList();
 
         private static async Task SetVideoLocationAsync()
         {
@@ -861,6 +1301,7 @@ namespace Segra.Backend.App
             }
             finally
             {
+                ClearActiveSocket(webSocket);
                 if (webSocket.State != WebSocketState.Closed && webSocket.State != WebSocketState.Aborted)
                 {
                     await webSocket.CloseAsync(WebSocketCloseStatus.InternalServerError, "Server-side error", CancellationToken.None);
@@ -869,11 +1310,12 @@ namespace Segra.Backend.App
             }
         }
 
-        private static async Task HandleSelectGameExecutable()
+        // Without a path the file picker is shown; with one (a running app) it is used as the pick
+        private static async Task HandleSelectGameExecutable(string? path = null)
         {
             try
             {
-                string? pickedFile = await PlatformServices.Dialogs.PickFileAsync("Select Game Executable", "Executable Files (*.exe)", "exe");
+                string? pickedFile = path ?? await PlatformServices.Dialogs.PickFileAsync("Select Game Executable", "Executable Files (*.exe)", "exe");
 
                 if (pickedFile != null)
                 {
@@ -904,10 +1346,15 @@ namespace Segra.Backend.App
                     await SendFrontendMessage("SelectedGameExecutable", gameObject);
                     Log.Information($"Selected game executable: {filePath}{(catalogName != null ? $" (matched catalog game '{catalogName}')" : "")}");
                 }
+                else
+                {
+                    await SendFrontendMessage("SelectedGameExecutable", new { paths = Array.Empty<string>() });
+                }
             }
             catch (Exception ex)
             {
                 Log.Error($"Error selecting game executable: {ex.Message}");
+                await SendFrontendMessage("SelectedGameExecutable", new { paths = Array.Empty<string>() });
                 await ShowModal("Error", $"Failed to select game executable: {ex.Message}", "error");
             }
         }
