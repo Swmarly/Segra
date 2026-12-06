@@ -883,12 +883,30 @@ namespace Segra.Backend.App
         {
             Log.Information($"{message}");
             message.TryGetProperty("Id", out JsonElement idElement);
-            await AiService.CreateHighlight(idElement.GetString()!);
+            var result = await AiService.CreateHighlight(idElement.GetString()!, includeManualBookmarks: true);
+            if (result == HighlightCreationResult.NoHighlightMoments)
+            {
+                await ShowModal(
+                    "No saved highlight moments",
+                    "Segra couldn't find highlight bookmarks or recognized chapter markers in this recording. Add bookmarks to the session and try again.",
+                    "info");
+            }
         }
 
         private static async Task HandleCreateAiClipsForSessions(JsonElement message)
         {
             Log.Information($"CreateAiClipsForSessions: {message}");
+
+            HashSet<string>? requestedIds = null;
+            if (message.ValueKind == JsonValueKind.Object &&
+                message.TryGetProperty("Ids", out JsonElement idsElement) &&
+                idsElement.ValueKind == JsonValueKind.Array)
+            {
+                requestedIds = idsElement.EnumerateArray()
+                    .Where(id => id.ValueKind == JsonValueKind.String)
+                    .Select(id => id.GetString()!)
+                    .ToHashSet(StringComparer.Ordinal);
+            }
 
             HashSet<string>? requestedFileNames = null;
             if (message.ValueKind == JsonValueKind.Object &&
@@ -906,7 +924,7 @@ namespace Segra.Backend.App
             var sessions = AppState.Instance.Content
                 .Where(content => content.Type == Content.ContentType.Session)
                 .Where(content => requestedFileNames == null || requestedFileNames.Contains(content.FileName))
-                .Where(content => content.Bookmarks.Any(bookmark => bookmark.Type.IncludeInHighlight()))
+                .Where(content => requestedIds == null || requestedIds.Contains(content.Id))
                 .OrderBy(content => content.CreatedAt)
                 .ToList();
 
@@ -914,7 +932,7 @@ namespace Segra.Backend.App
             {
                 await ShowModal(
                     "No highlights to generate",
-                    "No sessions with highlight moments were found.",
+                    "No saved full sessions were found.",
                     "info");
                 return;
             }
@@ -922,9 +940,12 @@ namespace Segra.Backend.App
             Log.Information($"Creating highlights for {sessions.Count} session(s)");
             int createdCount = 0;
             int deletedCount = 0;
+            int noMomentsCount = 0;
             foreach (var session in sessions)
             {
-                var result = await AiService.CreateHighlight(session.Id);
+                var result = await AiService.CreateHighlight(session.Id, includeManualBookmarks: true);
+                if (result == HighlightCreationResult.NoHighlightMoments)
+                    noMomentsCount++;
                 if (result != HighlightCreationResult.Created)
                 {
                     Log.Information(
@@ -943,6 +964,16 @@ namespace Segra.Backend.App
             if (deletedCount > 0)
             {
                 await SettingsService.LoadContentFromFolderIntoState(sendToFrontend: true);
+            }
+
+            int failedCount = sessions.Count - createdCount - noMomentsCount;
+            if (noMomentsCount > 0 || failedCount > 0)
+            {
+                await ShowModal(
+                    "Highlight scan complete",
+                    $"Created {createdCount} highlight(s). {noMomentsCount} session(s) had no saved highlight moments. " +
+                    $"{failedCount} session(s) could not be processed. Sessions without a generated highlight were kept.",
+                    "info");
             }
 
             Log.Information(

@@ -248,8 +248,26 @@ namespace Segra.Backend.Recorder
                 Log.Information($"Recovering file: {orphanedFile.FileName}");
                 await SendProgress(0, "importing");
 
-                if (EmbeddedMetadataService.IsUnfinishedFragmented(orphanedFile.FilePath))
-                    await RemuxUnfinished(orphanedFile.FilePath, p => _ = SendProgress(p * 90, "importing"));
+                var embedded = orphanedFile.Embedded;
+                var bookmarks = embedded?.Bookmarks;
+                if (bookmarks is not { Count: > 0 })
+                {
+                    try
+                    {
+                        bookmarks = await EmbeddedMetadataService.ReadChapterBookmarksAsync(orphanedFile.FilePath);
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Warning(ex, "Could not read chapters from {Path}", orphanedFile.FilePath);
+                    }
+                }
+
+                if (EmbeddedMetadataService.IsUnfinishedFragmented(orphanedFile.FilePath) ||
+                    await Mp4BoxReader.ReadVideoInfoAsync(orphanedFile.FilePath) is not
+                        { Duration.Ticks: > 0, Width: > 0, Height: > 0 })
+                {
+                    await RemuxForRecovery(orphanedFile.FilePath, p => SendProgress(p * 90, "importing"));
+                }
 
                 string gameName;
                 if (!string.IsNullOrEmpty(detectedGame))
@@ -263,7 +281,6 @@ namespace Segra.Backend.Recorder
                 }
 
                 DateTime createdAt = File.GetCreationTime(orphanedFile.FilePath);
-                var embedded = orphanedFile.Embedded;
                 // The game ids only apply when the user kept the embedded game
                 bool sameGame = embedded != null && string.Equals(embedded.Game, gameName, StringComparison.Ordinal);
 
@@ -271,7 +288,7 @@ namespace Segra.Backend.Recorder
                     orphanedFile.FilePath,
                     orphanedFile.Type,
                     gameName,
-                    embedded?.Bookmarks,
+                    bookmarks,
                     embedded?.Title,
                     embedded?.CreatedAt ?? (createdAt != DateTime.MinValue ? createdAt : null),
                     igdbId: sameGame ? embedded!.IgdbId : null,
@@ -281,6 +298,9 @@ namespace Segra.Backend.Recorder
                     gameExePath: sameGame ? embedded!.GameExePath : null,
                     matches: embedded?.Matches
                 );
+
+                if (recoveredId == null)
+                    throw new IOException("Could not save the recovered recording's metadata.");
 
                 await SendProgress(92, "importing");
                 await ContentService.CreateThumbnail(orphanedFile.FilePath, orphanedFile.Type, recoveredId);
@@ -293,20 +313,26 @@ namespace Segra.Backend.Recorder
             catch (Exception ex)
             {
                 Log.Error($"Failed to recover file {orphanedFile.FileName}: {ex.Message}");
-                await SendProgress(100, "error", "Recovery failed");
+                await SendProgress(100, "error", $"Recovery failed: {ex.Message}");
             }
         }
 
-        // Lossless copy into a regular MP4 so it gets a duration and seek index; keeps the original if it fails
-        private static async Task RemuxUnfinished(string filePath, Action<double> onProgress)
+        // Rebuild timestamps and the seek index without re-encoding. Replace the source only after validation.
+        private static async Task RemuxForRecovery(string filePath, Func<double, Task> onProgress)
         {
-            string tempPath = filePath + ".remux.tmp";
+            string tempPath = filePath + $".{Guid.NewGuid():N}.remux.tmp";
             using var stopPolling = new CancellationTokenSource();
+            Task progressTask = Task.CompletedTask;
             try
             {
-                Log.Information($"Remuxing unfinished recording: {filePath}");
-                List<string> arguments = ["-y", "-i", filePath, "-map", "0", "-c", "copy"];
-                // Stream copy drops OBS's track names (trak/udta/name), so carry them over as titles
+                Log.Information($"Remuxing recording for recovery: {filePath}");
+                List<string> arguments =
+                [
+                    "-fflags", "+discardcorrupt", "-i", filePath,
+                    "-map", "0:v:0", "-map", "0:a?", "-map_chapters", "-1",
+                    "-c", "copy", "-avoid_negative_ts", "make_zero"
+                ];
+                // Stream copy drops OBS's track names (trak/udta/name), so carry them over as titles.
                 var trackNames = await Mp4BoxReader.ReadAudioTrackNamesAsync(filePath);
                 for (int t = 0; t < (trackNames?.Count ?? 0); t++)
                 {
@@ -315,39 +341,54 @@ namespace Segra.Backend.Recorder
                 }
                 arguments.AddRange(["-f", "mp4", tempPath]);
 
-                // A stream copy is about as large as its source, so the output size tracks progress
                 long sourceSize = new FileInfo(filePath).Length;
-                _ = Task.Run(async () =>
-                {
-                    while (true)
-                    {
-                        await Task.Delay(500);
-                        // Checked after the delay so no update lands after the final one
-                        if (stopPolling.IsCancellationRequested)
-                            break;
-                        var temp = new FileInfo(tempPath);
-                        if (temp.Exists && sourceSize > 0)
-                            onProgress(Math.Min(1, (double)temp.Length / sourceSize));
-                    }
-                });
-
+                progressTask = ReportRemuxProgress(tempPath, sourceSize, onProgress, stopPolling.Token);
                 await FFmpegService.RunSimple(arguments);
-                stopPolling.Cancel();
+
+                if (await Mp4BoxReader.ReadVideoInfoAsync(tempPath) is not
+                    { Duration.Ticks: > 0, Width: > 0, Height: > 0 })
+                {
+                    throw new InvalidDataException("The repaired file has no usable video index.");
+                }
+
                 File.Move(tempPath, filePath, overwrite: true);
-                Log.Information($"Remuxed unfinished recording: {filePath}");
             }
-            catch (Exception ex)
+            finally
             {
                 stopPolling.Cancel();
-                Log.Warning($"Could not remux {filePath}, keeping it as is: {ex.Message}");
+                await progressTask;
                 try
                 {
                     File.Delete(tempPath);
                 }
-                catch (Exception)
+                catch (IOException ex)
                 {
-                    // Best effort
+                    Log.Warning(ex, "Could not remove recovery temporary file {Path}", tempPath);
                 }
+                catch (UnauthorizedAccessException ex)
+                {
+                    Log.Warning(ex, "Could not remove recovery temporary file {Path}", tempPath);
+                }
+            }
+        }
+
+        private static async Task ReportRemuxProgress(
+            string tempPath, long sourceSize, Func<double, Task> onProgress, CancellationToken cancellationToken)
+        {
+            using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(500));
+            try
+            {
+                while (await timer.WaitForNextTickAsync(cancellationToken))
+                {
+                    var temp = new FileInfo(tempPath);
+                    if (temp.Exists && sourceSize > 0)
+                        await onProgress(Math.Min(1, (double)temp.Length / sourceSize));
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { }
+            catch (Exception ex)
+            {
+                Log.Debug(ex, "Could not report recording recovery progress");
             }
         }
 

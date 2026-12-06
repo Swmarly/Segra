@@ -5,10 +5,10 @@ import { useAppState } from '../Context/AppStateContext';
 import { useClipping } from '../Context/ClippingContext';
 import { useSettings } from '../Context/SettingsContext';
 import ContentCard from '../Components/ContentCard';
-import { includeInHighlight } from '../Models/types';
 import { useAiHighlights } from '../Context/AiHighlightsContext';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 import Button from '../Components/Button';
+import { useDeleteConfirmation } from '../Hooks/useDeleteConfirmation';
 import LiveSessionCard from '../Components/LiveSessionCard';
 
 export default function Sessions() {
@@ -27,6 +27,7 @@ export default function Sessions() {
   const liveRecording = recording ?? (isFinishing ? lastRecording : null);
   const showLiveCard = showLiveSessionCard && !!liveRecording?.filePath;
   const { aiProgress } = useAiHighlights();
+  const confirmDelete = useDeleteConfirmation();
 
   const showProgress = showLiveCard || isFinishingRecording || isMergingSessions;
   const isSavingRecording = isFinishingRecording && !showLiveCard;
@@ -46,22 +47,26 @@ export default function Sessions() {
     </>
   );
 
-  const processingFileNames = new Set(
+  const processingIds = new Set(
     Object.values(aiProgress)
       .filter((progress) => progress.status === 'processing')
-      .map((progress) => progress.content.fileName),
+      .map((progress) => progress.content.id),
   );
   const eligibleSessions = content.filter(
-    (item) =>
-      item.type === 'Session' &&
-      !processingFileNames.has(item.fileName) &&
-      item.bookmarks.some((bookmark) => includeInHighlight(bookmark.type)),
+    (item) => item.type === 'Session' && !processingIds.has(item.id),
   );
 
   const generateOldHighlights = () => {
     if (eligibleSessions.length === 0) return;
-    sendMessageToBackend('CreateAiClipsForSessions', {
-      FileNames: eligibleSessions.map((session) => session.fileName),
+    confirmDelete({
+      title: 'Generate highlights and delete source sessions?',
+      description:
+        'Segra will scan the saved full sessions for highlight bookmarks and chapter markers. A full session is permanently deleted after its highlight is created.',
+      confirmText: 'Generate & Delete',
+      onConfirm: () =>
+        sendMessageToBackend('CreateAiClipsForSessions', {
+          Ids: eligibleSessions.map((session) => session.id),
+        }),
     });
   };
 
@@ -85,7 +90,7 @@ export default function Sessions() {
             title={
               eligibleSessions.length > 0
                 ? `Generate highlights and delete ${eligibleSessions.length} full session${eligibleSessions.length === 1 ? '' : 's'} after successful creation`
-                : 'No old sessions with highlight moments'
+                : 'No full sessions available to scan'
             }
           >
             <Crown size={16} />

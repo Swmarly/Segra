@@ -7,7 +7,7 @@ namespace Segra.Backend.Media
 {
     internal class AiService
     {
-        public static async Task<HighlightCreationResult> CreateHighlight(string contentId)
+        public static async Task<HighlightCreationResult> CreateHighlight(string contentId, bool includeManualBookmarks = false)
         {
             using var work = BackgroundWork.Begin();
             string highlightId = Guid.NewGuid().ToString();
@@ -24,17 +24,33 @@ namespace Segra.Backend.Media
                     return HighlightCreationResult.NoSourceContent;
                 }
 
-                int momentCount = content.Bookmarks.Count(b => b.Type.IncludeInHighlight());
-                if (momentCount == 0)
+                var bookmarks = content.Bookmarks
+                    .Where(b => HighlightService.IsHighlightBookmark(b, includeManualBookmarks))
+                    .ToList();
+
+                if (bookmarks.Count == 0 && includeManualBookmarks && File.Exists(content.FilePath))
+                {
+                    await SendProgress(highlightId, 0, "processing", "Scanning recording for saved moments...", content);
+                    var embedded = await EmbeddedMetadataService.ReadAsync(content.FilePath);
+                    bookmarks = embedded?.Bookmarks.Where(b => HighlightService.IsHighlightBookmark(b, true)).ToList() ?? [];
+                    if (bookmarks.Count == 0)
+                    {
+                        bookmarks = (await EmbeddedMetadataService.ReadChapterBookmarksAsync(content.FilePath))
+                            .Where(b => HighlightService.IsHighlightBookmark(b, true))
+                            .ToList();
+                    }
+                }
+
+                if (bookmarks.Count == 0)
                 {
                     Log.Information($"No highlight bookmarks found for: {content.FileName}");
-                    await SendProgress(highlightId, -1, "error", "No highlight moments found in this session", content);
+                    await SendProgress(highlightId, -1, "error", "No saved highlight moments found in this session", content);
                     return HighlightCreationResult.NoHighlightMoments;
                 }
 
-                await SendProgress(highlightId, 0, "processing", $"Found {momentCount} moments", content);
+                await SendProgress(highlightId, 0, "processing", $"Found {bookmarks.Count} moments", content);
 
-                return await HighlightService.CreateHighlightFromBookmarks(contentId, async (progress, message) =>
+                return await HighlightService.CreateHighlightFromBookmarks(content, bookmarks, async (progress, message) =>
                 {
                     string status = progress < 0 ? "error" : progress >= 100 ? "done" : "processing";
                     await SendProgress(highlightId, progress, status, message, content);

@@ -1,7 +1,9 @@
 using Serilog;
 using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Globalization;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Segra.Backend.App;
@@ -141,6 +143,47 @@ namespace Segra.Backend.Media
             }
         });
 
+        internal static async Task<List<Bookmark>> ReadChapterBookmarksAsync(string filePath)
+        {
+            if (!FFmpegService.FFmpegExists())
+                return [];
+
+            // FFmpeg reads both QuickTime chapter tracks and Nero chapter lists.
+            string metadata = await FFmpegService.GetMetadata(filePath, timeoutSeconds: 10);
+            var bookmarks = new List<Bookmark>();
+            foreach (Match chapter in Regex.Matches(metadata,
+                @"^[ \t]*Chapter #\d+:\d+: start (?<time>\d+(?:\.\d+)?), end [^\r\n]+\r?\n[ \t]*Metadata:\r?\n[ \t]*title[ \t]*:[ \t]*(?<title>[^\r\n]+)", RegexOptions.Multiline))
+            {
+                string title = chapter.Groups["title"].Value.Trim();
+                if (!double.TryParse(chapter.Groups["time"].Value, CultureInfo.InvariantCulture, out double seconds) ||
+                    seconds >= TimeSpan.MaxValue.TotalSeconds ||
+                    !TryParseChapterTitle(title, out var type, out var subtype))
+                    continue;
+
+                bookmarks.Add(new Bookmark { Time = TimeSpan.FromSeconds(seconds), Type = type, Subtype = subtype });
+            }
+            return bookmarks;
+        }
+
+        private static bool TryParseChapterTitle(string title, out BookmarkType type, out BookmarkSubtype? subtype)
+        {
+            subtype = null;
+            int suffix = title.IndexOf(" (", StringComparison.Ordinal);
+            string name = suffix < 0 ? title : title[..suffix];
+            if (name.Equals("Bookmark", StringComparison.OrdinalIgnoreCase))
+                name = nameof(BookmarkType.Manual);
+
+            if (!Enum.TryParse(name, ignoreCase: true, out type) ||
+                !name.Equals(type.ToString(), StringComparison.OrdinalIgnoreCase) || !Enum.IsDefined(type))
+                return false;
+
+            if (suffix >= 0 && title.EndsWith(')') &&
+                Enum.TryParse(title[(suffix + 2)..^1], ignoreCase: true, out BookmarkSubtype parsed) &&
+                Enum.IsDefined(parsed))
+                subtype = parsed;
+            return true;
+        }
+
         /// <summary>
         /// True for a hybrid MP4 that never got finalized (its fragments are still in place), e.g. after a crash.
         /// Players see such a file as a live stream without a duration.
@@ -191,6 +234,10 @@ namespace Segra.Backend.Media
                 Log.Warning($"Could not embed metadata in {filePath}: unsupported MP4 layout");
                 return;
             }
+
+            // Fragment offsets can depend on the initialization segment's position.
+            if (top.Any(box => box.Type == "moof"))
+                return;
 
             var bookmarks = metadata.Bookmarks;
             string json = JsonSerializer.Serialize(metadata);

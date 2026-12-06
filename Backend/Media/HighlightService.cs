@@ -29,31 +29,11 @@ namespace Segra.Backend.Media
         /// Creates a highlight video from all highlight-worthy bookmarks (Kill, Goal, etc.).
         /// Uses stream copy for fast extraction without re-encoding.
         /// </summary>
-        public static async Task<HighlightCreationResult> CreateHighlightFromBookmarks(string contentId, Action<int, string>? progressCallback = null)
+        internal static async Task<HighlightCreationResult> CreateHighlightFromBookmarks(
+            Content content, List<Bookmark> highlightBookmarks, Action<int, string>? progressCallback = null)
         {
             try
             {
-                Log.Information($"Starting highlight creation for: {contentId}");
-
-                Content? content = AppState.Instance.Content.FirstOrDefault(x => x.Id == contentId);
-                if (content == null)
-                {
-                    Log.Warning($"No content found matching id: {contentId}");
-                    return HighlightCreationResult.NoSourceContent;
-                }
-
-                List<Bookmark> highlightBookmarks = content.Bookmarks
-                    .Where(b => b.Type.IncludeInHighlight())
-                    .OrderBy(b => b.Time)
-                    .ToList();
-
-                if (highlightBookmarks.Count == 0)
-                {
-                    Log.Information($"No highlight bookmarks found for: {content.FileName}");
-                    progressCallback?.Invoke(-1, "No highlight moments found in this session");
-                    return HighlightCreationResult.NoHighlightMoments;
-                }
-
                 Log.Information($"Found {highlightBookmarks.Count} bookmarks to include in highlight");
                 progressCallback?.Invoke(5, $"Found {highlightBookmarks.Count} moments");
 
@@ -140,11 +120,14 @@ namespace Segra.Backend.Media
             }
             catch (Exception ex)
             {
-                Log.Error(ex, $"Error creating highlight for {contentId}");
+                Log.Error(ex, $"Error creating highlight for {content.Id}");
                 progressCallback?.Invoke(-1, $"Error: {ex.Message}");
                 return HighlightCreationResult.Failed;
             }
         }
+
+        internal static bool IsHighlightBookmark(Bookmark bookmark, bool includeManualBookmarks) =>
+            bookmark.Type.IncludeInHighlight() || (includeManualBookmarks && bookmark.Type == BookmarkType.Manual);
 
         private static List<TimeSegment> CreateHighlightSegments(List<Bookmark> bookmarks, double paddingBefore, double paddingAfter)
         {
@@ -268,9 +251,10 @@ namespace Segra.Backend.Media
                     tempFiles.Add(tempFile);
                     await FFmpegService.RunSimple(arguments);
 
-                    if (!File.Exists(tempFile))
+                    if (await Mp4BoxReader.ReadVideoInfoAsync(tempFile) is not
+                        { Duration.Ticks: > 0, Width: > 0, Height: > 0 })
                     {
-                        Log.Error($"Failed to extract segment {i + 1}");
+                        Log.Error($"No usable video in extracted segment {i + 1}");
                         return false;
                     }
 
@@ -346,7 +330,8 @@ namespace Segra.Backend.Media
                 await FFmpegService.RunSimple(concatArguments);
 
                 progressCallback?.Invoke(1.0, "Done");
-                succeeded = File.Exists(outputFilePath);
+                succeeded = await Mp4BoxReader.ReadVideoInfoAsync(outputFilePath) is
+                    { Duration.Ticks: > 0, Width: > 0, Height: > 0 };
                 return succeeded;
             }
             catch (FFmpegException ffEx)

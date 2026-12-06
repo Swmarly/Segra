@@ -62,6 +62,7 @@ export default function ContentPage({
   const importSnapshotRef = useRef<Set<string> | null>(null);
 
   const [selectedItems, setSelectedItems] = useState<Set<string>>(new Set());
+  const [isSelectingClips, setIsSelectingClips] = useState(false);
   const [isCtrlPressed, setIsCtrlPressed] = useState(false);
   const [highlightedContentId, setHighlightedContentId] = useState<string | null>(null);
   const highlightTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -172,7 +173,7 @@ export default function ContentPage({
 
   const handleCardClick = useCallback(
     (video: Content, event?: React.MouseEvent) => {
-      if (event?.ctrlKey || isCtrlPressed) {
+      if (isSelectingClips || event?.ctrlKey || isCtrlPressed) {
         setSelectedItems((prev) => {
           const newSet = new Set(prev);
           if (newSet.has(video.id)) {
@@ -193,7 +194,7 @@ export default function ContentPage({
         }
       }
     },
-    [isCtrlPressed, selectedItems.size, setSelectedVideo, filteredItems],
+    [isSelectingClips, isCtrlPressed, selectedItems.size, setSelectedVideo, filteredItems],
   );
 
   const handleDeleteSelected = useCallback(() => {
@@ -207,6 +208,7 @@ export default function ContentPage({
       description: `Are you sure you want to permanently delete the selected ${count === 1 ? 'item' : `${count} items`}?\n\nThis action cannot be undone.`,
       onConfirm: () => {
         sendMessageToBackend('DeleteMultipleContent', { Ids: ids });
+        setIsSelectingClips(false);
         setSelectedItems(new Set());
       },
     });
@@ -273,6 +275,12 @@ export default function ContentPage({
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isModalOpen) return;
+      if (e.key === 'Escape') {
+        setIsSelectingClips(false);
+        setSelectedItems(new Set());
+        return;
+      }
+
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
 
       if (e.key === 'Control') {
@@ -286,10 +294,6 @@ export default function ContentPage({
         } else {
           setSelectedItems(new Set(filteredItems.map((item) => item.id)));
         }
-      }
-
-      if (e.key === 'Escape') {
-        setSelectedItems(new Set());
       }
 
       if (e.key === 'Delete' && selectedItems.size > 0) {
@@ -586,6 +590,19 @@ export default function ContentPage({
         </div>
         <div className="flex items-center gap-2">
           {headerActions}
+          {contentType === 'Clip' && filteredItems.length > 0 && (
+            <Button
+              variant="primary"
+              size="sm"
+              className="h-8"
+              onClick={() => {
+                if (isSelectingClips) setSelectedItems(new Set());
+                setIsSelectingClips(!isSelectingClips);
+              }}
+            >
+              {isSelectingClips ? 'Exit selection' : 'Select clips'}
+            </Button>
+          )}
           {(sectionId === 'sessions' || sectionId === 'replayBuffer') && (
             <Button
               variant="primary"
@@ -620,7 +637,10 @@ export default function ContentPage({
               onClick={(v, e) => handleCardClick(v, e)}
               type={contentType}
               isSelected={selectedItems.has(video.id)}
-              isSelectionMode={isCtrlPressed || selectedItems.size > 0 || marqueeRect !== null}
+              isSelectionMode={
+                isSelectingClips || isCtrlPressed || selectedItems.size > 0 || marqueeRect !== null
+              }
+              onToggleSelection={isSelectingClips ? () => handleCardClick(video) : undefined}
               isHighlighted={video.id === highlightedContentId}
               gameIcon={gameIconFor(video)}
             />
@@ -677,7 +697,10 @@ export default function ContentPage({
               variant="primary"
               size="sm"
               className="h-8"
-              onClick={() => setSelectedItems(new Set())}
+              onClick={() => {
+                setIsSelectingClips(false);
+                setSelectedItems(new Set());
+              }}
             >
               Cancel
             </Button>

@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState, useEffect, useLayoutEffect, useCallback } from 'react';
 import { useSettings } from '../Context/SettingsContext';
 import { useAppState, usePatchContent } from '../Context/AppStateContext';
-import { BookmarkType, Content, includeInHighlight } from '../Models/types';
+import { BookmarkType, Content } from '../Models/types';
 import { sendMessageToBackend } from '../Utils/MessageUtils';
 import { openFileLocation, contentTypeToFolderName } from '../Utils/FileUtils';
 import { useModal } from '../Context/ModalContext';
@@ -65,6 +65,7 @@ interface VideoCardProps {
   isLoading?: boolean; // Indicates if this is a loading (skeleton) card
   isSelected?: boolean; // Whether this card is selected in multi-select mode
   isSelectionMode?: boolean; // Whether multi-select mode is active
+  onToggleSelection?: () => void;
   isHighlighted?: boolean; // Briefly pulse the card to draw attention (e.g. after import)
   gameIcon?: { src: string | null; kind: 'game' | 'display' | 'import' }; // Shown before the title
 }
@@ -80,6 +81,7 @@ export default function ContentCard({
   isLoading,
   isSelected = false,
   isSelectionMode = false,
+  onToggleSelection,
   isHighlighted = false,
   gameIcon,
 }: VideoCardProps) {
@@ -463,9 +465,6 @@ export default function ContentCard({
 
   const uploadUrl = content?.uploadUrl;
 
-  const hasHighlightBookmarks = content?.bookmarks?.some((bookmark) =>
-    includeInHighlight(bookmark.type),
-  );
   const isCreatingHighlight = Object.values(aiProgress).some(
     (progress) => progress.content.id === content?.id && progress.status === 'processing',
   );
@@ -506,21 +505,15 @@ export default function ContentCard({
         <li>
           <Button
             variant="menuPurple"
-            disabled={!hasHighlightBookmarks || isCreatingHighlight}
+            disabled={isCreatingHighlight}
             onClick={() => {
-              if (!hasHighlightBookmarks || isCreatingHighlight) return;
+              if (isCreatingHighlight) return;
               closeMenu();
               handleCreateAiClip();
             }}
           >
             <Crown size={20} />
-            <span>
-              {isCreatingHighlight
-                ? 'Creating Highlight...'
-                : hasHighlightBookmarks
-                  ? 'Create Highlight'
-                  : 'No Highlights'}
-            </span>
+            <span>{isCreatingHighlight ? 'Creating Highlight...' : 'Create Highlight'}</span>
           </Button>
         </li>
       )}
@@ -626,6 +619,17 @@ export default function ContentCard({
           onLoad={markThumbnailLoaded}
           onError={markThumbnailLoaded}
         />
+        {onToggleSelection && (
+          <input
+            type="checkbox"
+            aria-label={`Select ${content!.title || content!.fileName}`}
+            checked={isSelected}
+            disabled={isBusy}
+            onClick={(event) => event.stopPropagation()}
+            onChange={onToggleSelection}
+            className="checkbox checkbox-primary absolute left-2 top-2 bg-base-300"
+          />
+        )}
         <span className="absolute bottom-2 right-2 bg-black/75 text-white text-xs px-2 py-1 rounded">
           {formattedDuration}
         </span>
